@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { useMemo, useState } from "react";
-import { Check, ChevronDown, Plus, Send, Settings2, Sparkles, Trash2, X, Zap } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Check, ChevronDown, FileDown, Mail, MapPin, Phone, Plus, Send, Settings2, Sparkles, Trash2 } from "lucide-react";
 import {
   DUE_TERMS,
   fmtDate,
@@ -23,22 +23,45 @@ interface Props {
   presets: Preset[];
   invoices: Invoice[];
   cfg: WebhookConfig;
-  onAddClient: (c: Omit<Client, "id">) => void;
+  onAddClient: (c: Omit<Client, "id">) => Client;
   onResult: (r: { ok: boolean; message: string; detail?: string; invoice?: Invoice }) => void;
+  onDownloadDraftPdf: (inv: Invoice) => void;
   onOpenSettings: () => void;
   onCancel: () => void;
 }
 
 const CURRENCIES: Currency[] = ["USD", "INR", "EUR", "GBP"];
 
-export default function Builder({ clients, presets, invoices, cfg, onAddClient, onResult, onOpenSettings, onCancel }: Props) {
+export default function Builder({
+  clients,
+  presets,
+  invoices,
+  cfg,
+  onAddClient,
+  onResult,
+  onDownloadDraftPdf,
+  onOpenSettings,
+  onCancel,
+}: Props) {
   const [clientId, setClientId] = useState(clients[0]?.id ?? "");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState(false);
-  const [draft, setDraft] = useState({ name: "", email: "", company: "", currency: "USD" as Currency, tax_rate: 0 });
+  const [draft, setDraft] = useState({
+    name: "",
+    email: "",
+    phone: "",
+    address: "",
+    company: "",
+    currency: "USD" as Currency,
+    tax_rate: 0,
+  });
 
   const client = clients.find((c) => c.id === clientId);
+
+  const [billingEmail, setBillingEmail] = useState(clients[0]?.email ?? "");
+  const [billingPhone, setBillingPhone] = useState(clients[0]?.phone ?? "");
+  const [billingAddress, setBillingAddress] = useState(clients[0]?.address ?? "");
 
   const [currency, setCurrency] = useState<Currency>(clients[0]?.currency ?? "USD");
   const [taxRate, setTaxRate] = useState(clients[0]?.tax_rate ?? 0);
@@ -46,8 +69,21 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
   const [dueDays, setDueDays] = useState(7);
   const [context, setContext] = useState("");
 
+  useEffect(() => {
+    if (!client) return;
+    setBillingEmail(client.email ?? "");
+    setBillingPhone(client.phone ?? "");
+    setBillingAddress(client.address ?? "");
+  }, [client?.id, client?.email, client?.phone, client?.address]);
+
   const [items, setItems] = useState<LineItem[]>([
-    { id: `li_${Date.now()}_0`, description: presets[0]?.name ?? "Editing service", quantity: 1, unit_price: presets[0]?.unit_price ?? 0, preset_id: presets[0]?.id },
+    {
+      id: `li_${Date.now()}_0`,
+      description: presets[0]?.name ?? "Editing service",
+      quantity: 1,
+      unit_price: presets[0]?.unit_price ?? 0,
+      preset_id: presets[0]?.id,
+    },
   ]);
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
@@ -61,13 +97,16 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
     setClientId(c.id);
     setCurrency(c.currency);
     setTaxRate(c.tax_rate);
+    setBillingEmail(c.email);
+    setBillingPhone(c.phone);
+    setBillingAddress(c.address);
     setPickerOpen(false);
     setAdding(false);
     setQuery("");
   };
 
   const filtered = clients.filter((c) =>
-    `${c.name} ${c.company} ${c.email}`.toLowerCase().includes(query.trim().toLowerCase()),
+    `${c.name} ${c.company} ${c.email} ${c.phone ?? ""}`.toLowerCase().includes(query.trim().toLowerCase()),
   );
 
   const setItem = (id: string, patch: Partial<LineItem>) =>
@@ -83,6 +122,25 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
 
   const valid = Boolean(client) && items.some((i) => i.description.trim() && i.quantity > 0);
 
+  const buildDraftInvoice = (): Invoice => ({
+    id: nextId,
+    client_id: client?.id ?? "",
+    project_context: context || "Untitled edit",
+    currency,
+    tax_rate: taxRate,
+    discount,
+    due_days: dueDays,
+    created_at: new Date().toISOString(),
+    due_date: dueDate.toISOString(),
+    status: "sent",
+    line_items: items.filter((i) => i.description.trim()).map((i) => ({ ...i })),
+    turnaround_days: 0,
+    idempotency_key: idem,
+    billing_email: billingEmail.trim() || client?.email || "—",
+    billing_phone: billingPhone.trim() || client?.phone || "—",
+    billing_address: billingAddress.trim() || client?.address || "—",
+  });
+
   async function submit() {
     if (!client || !valid || phase === "sending" || phase === "sent") return;
     setPhase("sending");
@@ -96,6 +154,9 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
       discount,
       due_days: dueDays,
       project_context: context,
+      billing_email: billingEmail,
+      billing_phone: billingPhone,
+      billing_address: billingAddress,
     });
     const res = await dispatchInvoice(payload, cfg);
     if (!res.ok) {
@@ -105,29 +166,23 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
       setTimeout(() => setPhase("idle"), 2600);
       return;
     }
-    const invoice: Invoice = {
-      id: nextId,
-      client_id: client.id,
-      project_context: context || "Untitled edit",
-      currency,
-      tax_rate: taxRate,
-      discount,
-      due_days: dueDays,
-      created_at: new Date().toISOString(),
-      due_date: dueDate.toISOString(),
-      status: "sent",
-      line_items: items.filter((i) => i.description.trim()).map((i) => ({ ...i })),
-      turnaround_days: 0,
-      idempotency_key: idem,
-    };
+    const invoice = buildDraftInvoice();
     setPhase("sent");
     onResult({ ok: true, message: res.message, detail: res.detail, invoice });
-    setIdem(uuid()); // key resets only after a successful submission
+    setIdem(uuid());
     setTimeout(() => {
       setPhase("idle");
       setContext("");
       setDiscount(0);
-      setItems([{ id: `li_${Date.now()}_reset`, description: presets[0]?.name ?? "", quantity: 1, unit_price: presets[0]?.unit_price ?? 0, preset_id: presets[0]?.id }]);
+      setItems([
+        {
+          id: `li_${Date.now()}_reset`,
+          description: presets[0]?.name ?? "",
+          quantity: 1,
+          unit_price: presets[0]?.unit_price ?? 0,
+          preset_id: presets[0]?.id,
+        },
+      ]);
     }, 2200);
   }
 
@@ -140,13 +195,13 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
         transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          void submit();
         }}
         className="min-w-0 space-y-5"
       >
         <header className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <Micro>15-second invoice builder</Micro>
+            <Micro>Invoice builder</Micro>
             <h2 className="mt-1.5 text-[clamp(1.5rem,3vw,2.1rem)] font-extrabold leading-none tracking-[-0.035em]">
               New Invoice
             </h2>
@@ -165,10 +220,10 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
           </div>
         </header>
 
-        {/* client */}
-        <section className="rounded-xl border border-hair bg-white p-5 shadow-sheet">
+        {/* client & contact details */}
+        <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
           <div className="mb-3 flex items-center justify-between">
-            <Micro>01 · Client</Micro>
+            <Micro>01 · Client &amp; Invoice Details</Micro>
             <span className="font-mono text-[10px] text-mute">1-click autofill</span>
           </div>
 
@@ -259,8 +314,10 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
                           <div className="grid gap-2 pt-3 sm:grid-cols-2">
                             <input className={inputCls} placeholder="Name" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
                             <input className={inputCls} placeholder="Company" value={draft.company} onChange={(e) => setDraft({ ...draft, company: e.target.value })} />
-                            <input className={inputCls} placeholder="Email" value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} />
-                            <div className="grid grid-cols-2 gap-2">
+                            <input className={inputCls} placeholder="Email-ID" value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} />
+                            <input className={inputCls} placeholder="Mobile Number" value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} />
+                            <input className={`${inputCls} sm:col-span-2`} placeholder="Address" value={draft.address} onChange={(e) => setDraft({ ...draft, address: e.target.value })} />
+                            <div className="grid grid-cols-2 gap-2 sm:col-span-2">
                               <select className={inputCls} value={draft.currency} onChange={(e) => setDraft({ ...draft, currency: e.target.value as Currency })}>
                                 {CURRENCIES.map((c) => (
                                   <option key={c}>{c}</option>
@@ -272,19 +329,22 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
                               type="button"
                               onClick={() => {
                                 if (!draft.name.trim()) return;
-                                onAddClient({
+                                const created = onAddClient({
                                   name: draft.name.trim(),
                                   company: draft.company.trim() || "—",
                                   email: draft.email.trim() || "—",
+                                  phone: draft.phone.trim() || "—",
+                                  address: draft.address.trim() || "—",
                                   currency: draft.currency,
                                   tax_rate: draft.tax_rate,
                                 });
-                                setDraft({ name: "", email: "", company: "", currency: "USD", tax_rate: 0 });
+                                pickClient(created);
+                                setDraft({ name: "", email: "", phone: "", address: "", company: "", currency: "USD", tax_rate: 0 });
                                 setAdding(false);
                               }}
                               className="rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white sm:col-span-2"
                             >
-                              Save & select client
+                              Save &amp; select client
                             </button>
                           </div>
                         </motion.div>
@@ -295,10 +355,45 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
               )}
             </AnimatePresence>
           </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <label className="block">
+              <Label>Email-ID</Label>
+              <input
+                type="email"
+                aria-label="Email-ID"
+                className={inputCls}
+                placeholder="client@studio.com"
+                value={billingEmail}
+                onChange={(e) => setBillingEmail(e.target.value)}
+              />
+            </label>
+            <label className="block">
+              <Label>Mobile Number</Label>
+              <input
+                type="tel"
+                aria-label="Mobile Number"
+                className={inputCls}
+                placeholder="+1 (310) 555-0148"
+                value={billingPhone}
+                onChange={(e) => setBillingPhone(e.target.value)}
+              />
+            </label>
+            <label className="block sm:col-span-2">
+              <Label>Address</Label>
+              <input
+                aria-label="Address"
+                className={inputCls}
+                placeholder="Street address, suite, city, postal code"
+                value={billingAddress}
+                onChange={(e) => setBillingAddress(e.target.value)}
+              />
+            </label>
+          </div>
         </section>
 
         {/* line items */}
-        <section className="rounded-xl border border-hair bg-white p-5 shadow-sheet">
+        <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
           <div className="mb-3 flex items-center justify-between">
             <Micro>02 · Line Items</Micro>
             <span className="font-mono text-[10px] text-mute">{items.length} row{items.length > 1 ? "s" : ""}</span>
@@ -323,75 +418,95 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
                 transition={{ type: "spring", stiffness: 340, damping: 34 }}
                 className="overflow-hidden"
               >
-                <div className="mb-2 grid gap-2 rounded-lg border border-hair bg-paper/60 p-2.5 md:grid-cols-[minmax(0,1.15fr)_minmax(0,1.35fr)_72px_112px_34px] md:items-center">
-                  <div className="relative">
-                    <select
-                      aria-label="Service preset"
-                      value={it.preset_id ?? ""}
-                      onChange={(e) => {
-                        const p = presets.find((x) => x.id === e.target.value);
-                        if (p) setItem(it.id, { preset_id: p.id, description: p.name, unit_price: p.unit_price });
-                        else setItem(it.id, { preset_id: undefined });
-                      }}
-                      className={`${inputCls} appearance-none pr-8`}
-                    >
-                      <option value="">Custom / one-off</option>
-                      {presets.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-mute" />
+                <div className="mb-2.5 grid gap-2.5 rounded-lg border border-hair bg-paper/60 p-3 md:grid-cols-[minmax(0,1.15fr)_minmax(0,1.35fr)_72px_112px_34px] md:items-center md:p-2.5">
+                  <div>
+                    <span className="mb-1 block md:hidden">
+                      <Micro>Preset</Micro>
+                    </span>
+                    <div className="relative">
+                      <select
+                        aria-label="Service preset"
+                        value={it.preset_id ?? ""}
+                        onChange={(e) => {
+                          const p = presets.find((x) => x.id === e.target.value);
+                          if (p) setItem(it.id, { preset_id: p.id, description: p.name, unit_price: p.unit_price });
+                          else setItem(it.id, { preset_id: undefined });
+                        }}
+                        className={`${inputCls} appearance-none pr-8`}
+                      >
+                        <option value="">Custom / one-off</option>
+                        {presets.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown size={14} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-mute" />
+                    </div>
                   </div>
 
-                  <input
-                    aria-label="Description"
-                    className={inputCls}
-                    placeholder="What did you deliver?"
-                    value={it.description}
-                    onChange={(e) => setItem(it.id, { description: e.target.value })}
-                  />
-
-                  <input
-                    aria-label="Quantity"
-                    type="number"
-                    min={1}
-                    className={`${inputCls} text-center font-mono tabular`}
-                    value={it.quantity}
-                    onChange={(e) => setItem(it.id, { quantity: Math.max(0, Number(e.target.value)) })}
-                  />
-
-                  <div className="relative">
-                    <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-[12px] text-mute">
-                      {currency === "INR" ? "₹" : currency === "EUR" ? "€" : currency === "GBP" ? "£" : "$"}
+                  <div>
+                    <span className="mb-1 block md:hidden">
+                      <Micro>Description</Micro>
                     </span>
                     <input
-                      aria-label="Unit price"
-                      type="number"
-                      min={0}
-                      step="0.01"
-                      className={`${inputCls} pl-7 text-right font-mono tabular`}
-                      value={it.unit_price}
-                      onChange={(e) => setItem(it.id, { unit_price: Number(e.target.value) })}
+                      aria-label="Description"
+                      className={inputCls}
+                      placeholder="What did you deliver?"
+                      value={it.description}
+                      onChange={(e) => setItem(it.id, { description: e.target.value })}
                     />
                   </div>
 
-                  <button
-                    type="button"
-                    aria-label="Remove line item"
-                    onClick={() => removeItem(it.id)}
-                    disabled={items.length === 1}
-                    className="justify-self-end rounded-md p-2 text-mute transition hover:bg-white hover:text-overdue disabled:opacity-30 disabled:hover:text-mute"
-                  >
-                    <Trash2 size={15} />
-                  </button>
+                  <div className="grid grid-cols-2 gap-2 md:contents">
+                    <div>
+                      <span className="mb-1 block md:hidden">
+                        <Micro>Qty</Micro>
+                      </span>
+                      <input
+                        aria-label="Quantity"
+                        type="number"
+                        min={1}
+                        className={`${inputCls} text-center font-mono tabular`}
+                        value={it.quantity}
+                        onChange={(e) => setItem(it.id, { quantity: Math.max(0, Number(e.target.value)) })}
+                      />
+                    </div>
 
-                  <div className="flex items-center justify-between md:col-span-5 md:hidden">
-                    <Micro>Row total</Micro>
-                    <span className="font-mono text-[12px] font-bold tabular">
-                      {money(it.quantity * it.unit_price, currency)}
+                    <div>
+                      <span className="mb-1 block md:hidden">
+                        <Micro>Unit price</Micro>
+                      </span>
+                      <div className="relative">
+                        <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-[12px] text-mute">
+                          {currency === "INR" ? "₹" : currency === "EUR" ? "€" : currency === "GBP" ? "£" : "$"}
+                        </span>
+                        <input
+                          aria-label="Unit price"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          className={`${inputCls} pl-7 text-right font-mono tabular`}
+                          value={it.unit_price}
+                          onChange={(e) => setItem(it.id, { unit_price: Number(e.target.value) })}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between border-t border-hair pt-2 md:border-t-0 md:pt-0">
+                    <span className="font-mono text-[12px] font-bold tabular md:hidden">
+                      Row total: {money(it.quantity * it.unit_price, currency)}
                     </span>
+                    <button
+                      type="button"
+                      aria-label="Remove line item"
+                      onClick={() => removeItem(it.id)}
+                      disabled={items.length === 1}
+                      className="ml-auto rounded-md p-2 text-mute transition hover:bg-white hover:text-overdue disabled:opacity-30 disabled:hover:text-mute"
+                    >
+                      <Trash2 size={15} />
+                    </button>
                   </div>
                 </div>
               </motion.div>
@@ -408,9 +523,9 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
         </section>
 
         {/* settings */}
-        <section className="rounded-xl border border-hair bg-white p-5 shadow-sheet">
+        <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
           <Micro>03 · Invoice settings</Micro>
-          <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
             <label className="block">
               <Label>Currency</Label>
               <select className={inputCls} value={currency} onChange={(e) => setCurrency(e.target.value as Currency)}>
@@ -421,7 +536,7 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
             </label>
             <label className="block">
               <Label hint="%">Tax rate</Label>
-              <input className={`${inputCls} font-mono tabular`} type="number" min={0} value={taxRate} onChange={(e) => setTaxRate(Number(e.target.value))} />
+              <input className={`${inputCls} font-mono tabular`} type="number" min={0} max={100} value={taxRate} onChange={(e) => setTaxRate(Number(e.target.value))} />
             </label>
             <label className="block">
               <Label hint={currency}>Discount</Label>
@@ -440,7 +555,7 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
           </div>
 
           <label className="mt-4 block">
-            <Label hint="Context for AI email drafter">Project context</Label>
+            <Label>Project context</Label>
             <input
               className={inputCls}
               placeholder="e.g. November YouTube & Reels editing batch"
@@ -451,98 +566,74 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
         </section>
 
         {/* send */}
-        <section className="rounded-xl border border-hair bg-white p-5 shadow-sheet">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0">
-              <Micro>Idempotency key</Micro>
-              <p className="mt-1 truncate font-mono text-[11.5px] text-mute" title={idem}>
-                {idem}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setIdem(uuid())}
-              className="rounded-md border border-hair px-3 py-1.5 text-[12px] font-bold text-mute transition hover:text-ink"
-            >
-              Regenerate
-            </button>
-          </div>
-
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <div className="relative min-w-[260px] flex-1">
-            <button
-              type="submit"
-              disabled={phase === "sending" || phase === "sent" || !valid}
-              className={`relative h-14 w-full overflow-hidden rounded-lg px-6 text-[15px] font-extrabold tracking-tight transition-colors ${
-                phase === "sent"
-                  ? "bg-paid text-white"
-                  : phase === "error"
-                    ? "bg-overdue text-white"
-                    : `bg-ink text-white hover:bg-black ${valid ? "" : "opacity-45"}`
-              }`}
-            >
-              {phase === "sending" && (
-                <>
-                  <span className="absolute inset-x-0 bottom-0 h-8 border-t border-white/15 bg-white/5">
-                    {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((i) => (
-                      <span key={i} className="absolute top-0 h-2 w-px bg-white/30" style={{ left: `${(i + 1) * 8}%` }} />
-                    ))}
-                  </span>
-                  <motion.span
-                    aria-hidden
-                    className="absolute bottom-0 top-0 w-[2px] bg-overdue"
-                    initial={{ left: "-2%" }}
-                    animate={{ left: "102%" }}
-                    transition={{ duration: 1.1, repeat: Infinity, ease: "linear" }}
-                  >
-                    <span className="absolute -left-[4px] top-0 h-0 w-0 border-x-[5px] border-t-[6px] border-x-transparent border-t-overdue" />
-                  </motion.span>
-                </>
-              )}
-              <span className="relative flex items-center justify-center gap-2">
-                {phase === "sending" ? (
-                  <>Sending to n8n…</>
-                ) : phase === "sent" ? (
-                  <motion.span
-                    initial={{ scale: 0.6 }}
-                    animate={{ scale: [1, 1.16, 1] }}
-                    transition={{ duration: 0.5 }}
-                    className="flex items-center gap-2"
-                  >
-                    <Check size={18} /> Sent!
-                  </motion.span>
-                ) : phase === "error" ? (
-                  <>Failed — retry</>
-                ) : (
+        <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div className="relative flex-1">
+              <button
+                type="submit"
+                disabled={phase === "sending" || phase === "sent" || !valid}
+                className={`relative h-14 w-full overflow-hidden rounded-lg px-6 text-[15px] font-extrabold tracking-tight transition-colors ${
+                  phase === "sent"
+                    ? "bg-paid text-white"
+                    : phase === "error"
+                      ? "bg-overdue text-white"
+                      : `bg-ink text-white hover:bg-black ${valid ? "" : "opacity-45"}`
+                }`}
+              >
+                {phase === "sending" && (
                   <>
-                    <Send size={17} /> Generate &amp; Send Invoice
+                    <span className="absolute inset-x-0 bottom-0 h-8 border-t border-white/15 bg-white/5">
+                      {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((i) => (
+                        <span key={i} className="absolute top-0 h-2 w-px bg-white/30" style={{ left: `${(i + 1) * 8}%` }} />
+                      ))}
+                    </span>
+                    <motion.span
+                      aria-hidden
+                      className="absolute bottom-0 top-0 w-[2px] bg-overdue"
+                      initial={{ left: "-2%" }}
+                      animate={{ left: "102%" }}
+                      transition={{ duration: 1.1, repeat: Infinity, ease: "linear" }}
+                    >
+                      <span className="absolute -left-[4px] top-0 h-0 w-0 border-x-[5px] border-t-[6px] border-x-transparent border-t-overdue" />
+                    </motion.span>
                   </>
                 )}
-              </span>
-            </button>
-            {phase === "sent" && <Confetti />}
+                <span className="relative flex items-center justify-center gap-2">
+                  {phase === "sending" ? (
+                    <>Sending invoice…</>
+                  ) : phase === "sent" ? (
+                    <motion.span
+                      initial={{ scale: 0.6 }}
+                      animate={{ scale: [1, 1.16, 1] }}
+                      transition={{ duration: 0.5 }}
+                      className="flex items-center gap-2"
+                    >
+                      <Check size={18} /> Sent!
+                    </motion.span>
+                  ) : phase === "error" ? (
+                    <>Failed — retry</>
+                  ) : (
+                    <>
+                      <Send size={17} /> Generate &amp; Send Invoice
+                    </>
+                  )}
+                </span>
+              </button>
+              {phase === "sent" && <Confetti />}
             </div>
 
             <button
               type="button"
               onClick={onOpenSettings}
-              className="flex h-14 items-center gap-2 rounded-lg border border-hair bg-white px-4 text-[13px] font-bold text-mute transition hover:text-ink"
+              className="flex h-12 sm:h-14 items-center justify-center gap-2 rounded-lg border border-hair bg-white px-4 text-[13px] font-bold text-mute transition hover:text-ink"
             >
               <Settings2 size={16} /> Webhook
             </button>
           </div>
 
-          <p className="mt-3 flex items-start gap-2 text-[12px] text-mute">
-            <Zap size={13} className="mt-0.5 shrink-0 text-pending" />
-            {phase === "error" ? (
-              <span className="text-overdue">{error || "Request failed."}</span>
-            ) : (
-              <>
-                POST <span className="font-mono text-ink">{cfg.url}</span> ·{" "}
-                <span className="font-mono">{cfg.demo ? "demo mode (no live URL)" : "live n8n"}</span>
-              </>
-            )}
-          </p>
+          {phase === "error" && (
+            <p className="mt-3 text-[12px] text-overdue">{error || "Request failed."}</p>
+          )}
         </section>
       </motion.form>
 
@@ -562,7 +653,7 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
 
         <div className="relative">
           <TornEdge />
-          <div className="rounded-b-xl border border-t-0 border-hair bg-white px-6 pb-6 pt-5 shadow-lift">
+          <div className="rounded-b-xl border border-t-0 border-hair bg-white px-4 pb-5 pt-4 sm:px-6 sm:pb-6 sm:pt-5 shadow-lift">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <p className="font-mono text-[11px] font-bold tracking-[0.18em]">CUT/ROOM</p>
@@ -574,18 +665,33 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
               </div>
             </div>
 
-            <div className="mt-5 grid grid-cols-2 gap-4 border-y border-hair py-3">
-              <div>
+            <div className="mt-5 grid grid-cols-1 gap-3 border-y border-hair py-3.5 sm:grid-cols-[1.35fr_1fr]">
+              <div className="min-w-0 space-y-1">
                 <p className="micro text-mute">Billed to</p>
-                <p className="mt-1.5 text-[13px] font-bold">{client?.name ?? "— select a client —"}</p>
+                <p className="mt-1 text-[13px] font-bold">{client?.name ?? "— select a client —"}</p>
                 <p className="text-[12px] text-mute">{client?.company}</p>
-                <p className="truncate font-mono text-[11px] text-mute">{client?.email}</p>
+                <p className="flex items-center gap-1.5 truncate font-mono text-[11px] text-mute">
+                  <Mail size={11} className="shrink-0" />
+                  <span className="truncate">{billingEmail || client?.email || "—"}</span>
+                </p>
+                <p className="flex items-center gap-1.5 font-mono text-[11px] text-mute">
+                  <Phone size={11} className="shrink-0" />
+                  <span>{billingPhone || client?.phone || "—"}</span>
+                </p>
+                <p className="flex items-start gap-1.5 text-[11px] leading-snug text-mute">
+                  <MapPin size={11} className="mt-0.5 shrink-0" />
+                  <span>{billingAddress || client?.address || "—"}</span>
+                </p>
               </div>
-              <div className="text-right">
-                <p className="micro text-mute">Issued</p>
-                <p className="mt-1.5 font-mono text-[12px] tabular">{fmtDate(new Date().toISOString())}</p>
-                <p className="micro mt-2 text-mute">Due</p>
-                <p className="font-mono text-[12px] tabular">{fmtDate(dueDate.toISOString())}</p>
+              <div className="flex justify-between border-t border-hair pt-2.5 sm:block sm:border-t-0 sm:pt-0 sm:text-right">
+                <div>
+                  <p className="micro text-mute">Issued</p>
+                  <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(new Date().toISOString())}</p>
+                </div>
+                <div className="text-right">
+                  <p className="micro sm:mt-2 text-mute">Due</p>
+                  <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(dueDate.toISOString())}</p>
+                </div>
               </div>
             </div>
 
@@ -640,20 +746,18 @@ export default function Builder({ clients, presets, invoices, cfg, onAddClient, 
               </div>
             )}
 
-            <div className="mt-5 flex items-center justify-between border-t border-hair pt-3">
-              <span className="font-mono text-[10px] text-mute">Generated by CUT/ROOM → n8n</span>
-              <span className="flex items-end gap-[3px]" aria-hidden>
-                {[6, 10, 4, 14, 9, 18, 7, 12, 5, 11, 8].map((h, i) => (
-                  <span key={i} className="w-[3px] rounded-sm bg-ink/25" style={{ height: h }} />
-                ))}
-              </span>
+            <div className="mt-5 border-t border-hair pt-4">
+              <button
+                type="button"
+                disabled={!valid}
+                onClick={() => onDownloadDraftPdf(buildDraftInvoice())}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 py-2.5 text-[12.5px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
+              >
+                <FileDown size={15} /> Download Invoice PDF
+              </button>
             </div>
           </div>
         </div>
-
-        <p className="mt-3 flex items-center gap-2 text-[11.5px] text-mute">
-          <X size={12} className="rotate-45 text-overdue" /> Nothing is billed until you press send.
-        </p>
       </motion.aside>
     </div>
   );

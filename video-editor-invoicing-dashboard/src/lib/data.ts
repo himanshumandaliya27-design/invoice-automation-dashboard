@@ -5,6 +5,8 @@ export interface Client {
   id: string;
   name: string;
   email: string;
+  phone: string;
+  address: string;
   company: string;
   currency: Currency;
   tax_rate: number;
@@ -39,16 +41,64 @@ export interface Invoice {
   line_items: LineItem[];
   turnaround_days: number;
   idempotency_key: string;
+  billing_email?: string;
+  billing_phone?: string;
+  billing_address?: string;
 }
 
 /* ------------------------------------------------------------------ clients */
 
 export const SEED_CLIENTS: Client[] = [
-  { id: "cli_001", name: "Alex Rivera", email: "alex@creatorstudio.com", company: "Rivera Media LLC", currency: "USD", tax_rate: 0 },
-  { id: "cli_002", name: "Priya Nandakumar", email: "priya@kestrelmedia.co", company: "Kestrel Media", currency: "INR", tax_rate: 18 },
-  { id: "cli_003", name: "Tomás Beck", email: "tomas@beckco.studio", company: "Beck & Co Studio", currency: "EUR", tax_rate: 21 },
-  { id: "cli_004", name: "Hannah Whitfield", email: "hannah@northlinedocs.com", company: "Northline Docs", currency: "GBP", tax_rate: 20 },
-  { id: "cli_005", name: "Devon Osei", email: "devon@loopwork.tv", company: "Loopwork Films", currency: "USD", tax_rate: 0 },
+  {
+    id: "cli_001",
+    name: "Alex Rivera",
+    email: "alex@creatorstudio.com",
+    phone: "+1 (310) 555-0148",
+    address: "742 Sunset Blvd, Suite 400, Los Angeles, CA 90028",
+    company: "Rivera Media LLC",
+    currency: "USD",
+    tax_rate: 0,
+  },
+  {
+    id: "cli_002",
+    name: "Priya Nandakumar",
+    email: "priya@kestrelmedia.co",
+    phone: "+91 98204 51290",
+    address: "14th Main Rd, Indiranagar, Bengaluru, KA 560038",
+    company: "Kestrel Media",
+    currency: "INR",
+    tax_rate: 18,
+  },
+  {
+    id: "cli_003",
+    name: "Tomás Beck",
+    email: "tomas@beckco.studio",
+    phone: "+34 911 23 45 89",
+    address: "Calle de Velázquez 42, 28001 Madrid, Spain",
+    company: "Beck & Co Studio",
+    currency: "EUR",
+    tax_rate: 21,
+  },
+  {
+    id: "cli_004",
+    name: "Hannah Whitfield",
+    email: "hannah@northlinedocs.com",
+    phone: "+44 20 7946 0921",
+    address: "28 Redchurch St, Shoreditch, London E2 7DP, UK",
+    company: "Northline Docs",
+    currency: "GBP",
+    tax_rate: 20,
+  },
+  {
+    id: "cli_005",
+    name: "Devon Osei",
+    email: "devon@loopwork.tv",
+    phone: "+1 (646) 555-0193",
+    address: "185 Wythe Ave, Studio 3B, Brooklyn, NY 11249",
+    company: "Loopwork Films",
+    currency: "USD",
+    tax_rate: 0,
+  },
 ];
 
 /* -------------------------------------------------------------- presets */
@@ -221,12 +271,13 @@ export function seedInvoices(): Invoice[] {
       created = new Date(Date.now() - (row.age ?? 10) * DAY);
     }
     const due = new Date(created.getTime() + row.due_days * DAY);
+    const seedClient = SEED_CLIENTS.find((c) => c.id === row.client_id)!;
     return {
       id: row.id,
       client_id: row.client_id,
       project_context: row.ctx,
-      currency: SEED_CLIENTS.find((c) => c.id === row.client_id)!.currency,
-      tax_rate: SEED_CLIENTS.find((c) => c.id === row.client_id)!.tax_rate,
+      currency: seedClient.currency,
+      tax_rate: seedClient.tax_rate,
       discount: row.discount ?? 0,
       due_days: row.due_days,
       created_at: iso(created),
@@ -235,6 +286,9 @@ export function seedInvoices(): Invoice[] {
       status: row.status,
       turnaround_days: row.turnaround ?? 0,
       idempotency_key: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d".replace(/^/, "") + idx,
+      billing_email: seedClient.email,
+      billing_phone: seedClient.phone,
+      billing_address: seedClient.address,
       line_items: row.items.map(([description, quantity, unit_price, preset_id], i) => ({
         id: `li_${row.id}_${i}`,
         description,

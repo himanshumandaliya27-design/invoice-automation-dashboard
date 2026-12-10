@@ -38,18 +38,89 @@ export interface WebhookConfig {
   demo: boolean;
 }
 
-const envUrl = (import.meta.env.VITE_N8N_WEBHOOK_URL as string | undefined) ?? "";
-const envKey = (import.meta.env.VITE_N8N_API_KEY as string | undefined) ?? "";
+const envUrl = (import.meta.env?.VITE_N8N_WEBHOOK_URL as string | undefined) ?? "";
 
 export const DEFAULT_WEBHOOK: WebhookConfig = {
   url: envUrl || "/v1/invoice/create",
-  api_key: envKey,
+  api_key: "",
   demo: envUrl.trim() === "",
 };
 
+/**
+ * Persists only non-sensitive webhook fields (url, demo) to localStorage.
+ * The API key is held exclusively in React memory for the current session.
+ */
+export function useWebhookConfig() {
+  const [stored, setStored] = usePersistent<{ url: string; demo: boolean }>("cutroom.webhook", () => ({
+    url: DEFAULT_WEBHOOK.url,
+    demo: DEFAULT_WEBHOOK.demo,
+  }));
+  const [apiKey, setApiKey] = useState("");
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem("cutroom.webhook");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if ("api_key" in parsed) {
+          delete parsed.api_key;
+          window.localStorage.setItem("cutroom.webhook", JSON.stringify(parsed));
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const cfg: WebhookConfig = {
+    url: stored.url || DEFAULT_WEBHOOK.url,
+    demo: Boolean(stored.demo),
+    api_key: apiKey,
+  };
+
+  const setCfg = (next: WebhookConfig) => {
+    setStored({ url: next.url, demo: next.demo });
+    setApiKey(next.api_key);
+  };
+
+  return [cfg, setCfg] as const;
+}
+
+const PRIVATE_HOST_RE =
+  /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|169\.254\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|metadata\.google\.internal)$/i;
+
+export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "Webhook URL is required." };
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return { valid: true };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return { valid: false, reason: "Only HTTPS or HTTP webhook URLs are permitted." };
+    }
+    if (PRIVATE_HOST_RE.test(parsed.hostname)) {
+      return { valid: false, reason: "Private, loopback, and internal metadata hosts are blocked." };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, reason: "Enter a valid HTTPS webhook URL or relative path." };
+  }
+}
+
 export interface InvoicePayload {
   idempotency_key: string;
-  client: { client_id: string; name: string; email: string; company: string };
+  client: {
+    client_id: string;
+    name: string;
+    email: string;
+    phone: string;
+    address: string;
+    company: string;
+  };
   invoice_meta: { currency: Currency; tax_rate: number; discount: number; due_days: number; project_context: string };
   line_items: { description: string; quantity: number; unit_price: number }[];
 }
@@ -63,18 +134,32 @@ export function buildPayload(args: {
   discount: number;
   due_days: number;
   project_context: string;
+  billing_email?: string;
+  billing_phone?: string;
+  billing_address?: string;
 }): InvoicePayload {
   return {
     idempotency_key: args.idempotency_key,
-    client: { client_id: args.client.id, name: args.client.name, email: args.client.email, company: args.client.company },
+    client: {
+      client_id: args.client.id,
+      name: args.client.name,
+      email: (args.billing_email ?? args.client.email ?? "").trim(),
+      phone: (args.billing_phone ?? args.client.phone ?? "").trim(),
+      address: (args.billing_address ?? args.client.address ?? "").trim(),
+      company: args.client.company,
+    },
     invoice_meta: {
       currency: args.currency,
-      tax_rate: args.tax_rate,
-      discount: args.discount,
-      due_days: args.due_days,
-      project_context: args.project_context,
+      tax_rate: Math.min(100, Math.max(0, Number(args.tax_rate) || 0)),
+      discount: Math.max(0, Number(args.discount) || 0),
+      due_days: Math.max(0, Number(args.due_days) || 0),
+      project_context: args.project_context.trim().slice(0, 500),
     },
-    line_items: args.line_items.map((i) => ({ description: i.description, quantity: i.quantity, unit_price: i.unit_price })),
+    line_items: args.line_items.map((i) => ({
+      description: i.description.trim().slice(0, 240),
+      quantity: Math.max(1, Number(i.quantity) || 1),
+      unit_price: Math.max(0, Number(i.unit_price) || 0),
+    })),
   };
 }
 
@@ -87,33 +172,44 @@ export interface DispatchResult {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function dispatchInvoice(payload: InvoicePayload, cfg: WebhookConfig): Promise<DispatchResult> {
-  if (cfg.demo) {
-    await sleep(1400);
-    // eslint-disable-next-line no-console
-    console.info("[CUT/ROOM → n8n demo] POST", cfg.url, payload);
-    return { ok: true, message: "Demo mode — payload validated", detail: "No live n8n URL configured." };
+  const check = validateWebhookUrl(cfg.url);
+  if (!check.valid) {
+    return { ok: false, message: "Invalid webhook URL", detail: check.reason };
   }
+  if (cfg.demo) {
+    await sleep(750);
+    return { ok: true, message: "Invoice recorded (demo mode)", detail: "Saved locally to ledger." };
+  }
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 10_000);
   try {
-    const res = await fetch(cfg.url, {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (cfg.api_key.trim()) {
+      headers["x-api-key"] = cfg.api_key.trim();
+    }
+    const res = await fetch(cfg.url.trim(), {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-api-key": cfg.api_key },
+      headers,
       body: JSON.stringify(payload),
+      signal: controller.signal,
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      return { ok: false, message: `n8n responded ${res.status}`, detail: text.slice(0, 180) };
+      return { ok: false, message: `Webhook responded ${res.status}`, detail: text.slice(0, 180) };
     }
     const text = await res.text().catch(() => "");
-    let detail = "Accepted by n8n workflow.";
+    let detail = "Accepted by webhook workflow.";
     try {
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed === "object") detail = JSON.stringify(parsed).slice(0, 180);
     } catch {
       if (text) detail = text.slice(0, 180);
     }
-    return { ok: true, message: "Accepted by n8n", detail };
+    return { ok: true, message: "Accepted by webhook", detail };
   } catch (err) {
     return { ok: false, message: "Webhook unreachable", detail: err instanceof Error ? err.message : String(err) };
+  } finally {
+    window.clearTimeout(timeout);
   }
 }
 

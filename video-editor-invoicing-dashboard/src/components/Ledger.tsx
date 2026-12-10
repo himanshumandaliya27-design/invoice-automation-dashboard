@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useMemo, useRef, useState } from "react";
-import { Check, Eye, Plus, RefreshCw, Search } from "lucide-react";
+import { Check, Download, Eye, FileDown, Plus, RefreshCw, Search } from "lucide-react";
 import {
   DEFAULT_NOTE,
   buildActivity,
@@ -48,10 +48,22 @@ interface Props {
   onNew: () => void;
   onMarkPaid: (id: string) => void;
   onBreakdown: (inv: Invoice) => void;
+  onDownloadPdf: (inv: Invoice) => void;
+  onExportClientsCsv: () => void;
   onResend: (inv: Invoice) => void;
 }
 
-export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid, onBreakdown, onResend }: Props) {
+export default function Ledger({
+  invoices,
+  clients,
+  highlight,
+  onNew,
+  onMarkPaid,
+  onBreakdown,
+  onDownloadPdf,
+  onExportClientsCsv,
+  onResend,
+}: Props) {
   const [filter, setFilter] = useState<"all" | Status>("all");
   const [query, setQuery] = useState("");
 
@@ -91,7 +103,7 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
       .filter((i) => {
         if (!q) return true;
         const c = clientOf(i.client_id);
-        return [i.id, i.project_context, c?.name, c?.company, c?.email].join(" ").toLowerCase().includes(q);
+        return [i.id, i.project_context, c?.name, c?.company, c?.email, c?.phone].join(" ").toLowerCase().includes(q);
       })
       .sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -109,7 +121,7 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
   const greeting = today.getHours() < 12 ? "Good morning" : today.getHours() < 18 ? "Good afternoon" : "Good evening";
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 sm:space-y-6">
       {/* ---------------------------------------------------------- banner */}
       <motion.header
         initial={{ opacity: 0, y: 10 }}
@@ -126,30 +138,28 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
         <div className="absolute inset-0 bg-gradient-to-r from-paper via-paper/92 to-paper/35 md:via-paper/88 md:to-transparent" />
         <div className="absolute inset-0 bg-gradient-to-t from-white/70 via-transparent to-white/30" />
 
-        <div className="relative flex flex-wrap items-end justify-between gap-6 px-5 py-6 sm:px-7 sm:py-8">
+        <div className="relative flex flex-wrap items-end justify-between gap-6 px-4 py-5 sm:px-7 sm:py-8">
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
               <Micro className="text-ink">CUT/ROOM · Studio Ledger</Micro>
               <span className="hidden h-3 w-px bg-hair sm:block" />
               <span className="font-mono text-[11px] text-mute">
                 {today.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "long" })}
               </span>
             </div>
-            <h1 className="mt-3 text-[clamp(1.7rem,3.4vw,2.6rem)] font-extrabold leading-[1.05] tracking-[-0.035em]">
+            <h1 className="mt-2.5 text-[clamp(1.55rem,3.4vw,2.6rem)] font-extrabold leading-[1.05] tracking-[-0.035em] sm:mt-3">
               {greeting}, Maya.
             </h1>
             <p className="mt-2 max-w-md text-sm text-mute">
-              {invoices.length} invoices on the desk — {invoices.filter((i) => i.status !== "paid").length} still open on
-              the timeline, {kpi.overdueCount} past due.
+              {invoices.length} invoices on the desk — {invoices.filter((i) => i.status !== "paid").length} open,{" "}
+              {kpi.overdueCount} past due.
             </p>
-            <div className="mt-4 flex flex-wrap items-center gap-3">
+            <div className="mt-3.5 flex flex-wrap items-center gap-3 sm:mt-4">
               <RecPill />
-              <span className="font-mono text-[11px] text-mute">TL 00:00:00:00 → 00:47:12:18</span>
               <WaveformStrip className="hidden opacity-40 sm:flex" />
             </div>
           </div>
 
-          {/* desk cutouts */}
           <div className="absolute right-4 top-4 hidden items-start gap-4 xl:flex">
             <Polaroid src={frame01} caption="NORTHLINE_EP02.mov" rotate={-5} className="mt-8" />
             <div className="relative mt-2">
@@ -161,8 +171,8 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
       </motion.header>
 
       {/* --------------------------------------------------------- toolbar */}
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
+        <div className="relative w-full sm:min-w-[240px] sm:max-w-sm sm:flex-1">
           <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-mute" />
           <input
             value={query}
@@ -172,50 +182,59 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
             className="w-full rounded-full border border-hair bg-white py-2.5 pl-9 pr-4 text-sm placeholder:text-mute/80 transition focus:border-ink focus:outline-none focus:ring-2 focus:ring-ink/10"
           />
         </div>
-        <button
-          onClick={onNew}
-          className="group inline-flex items-center gap-2 rounded-full bg-ink px-5 py-2.5 text-sm font-bold text-white transition hover:bg-black active:scale-[0.98]"
-        >
-          <Plus size={16} className="transition group-hover:rotate-90" />
-          New Invoice
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={onNew}
+            className="group inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-ink px-4 py-2.5 text-sm font-bold text-white transition hover:bg-black active:scale-[0.98] sm:flex-initial sm:px-5"
+          >
+            <Plus size={16} className="transition group-hover:rotate-90" />
+            New Invoice
+          </button>
+          <button
+            onClick={onExportClientsCsv}
+            className="inline-flex flex-1 items-center justify-center gap-2 rounded-full border border-hair bg-white px-4 py-2.5 text-sm font-bold text-ink transition hover:border-ink active:scale-[0.98] sm:flex-initial"
+          >
+            <Download size={15} />
+            Export Clients CSV
+          </button>
+        </div>
       </div>
 
       {/* -------------------------------------------------------- KPI strip */}
-      <section className="grid gap-px overflow-hidden rounded-xl border border-hair bg-hair shadow-sheet sm:grid-cols-2 lg:grid-cols-4">
-        <KpiCell index="01" label="Total Revenue" hint={kpi.fallback ? "rolling 30d · USD" : "this month · USD equiv"}>
-          <span className="font-mono text-[clamp(1.4rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular">
+      <section className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-hair bg-hair shadow-sheet lg:grid-cols-4">
+        <KpiCell index="01" label="Total Revenue" hint={kpi.fallback ? "30d · USD" : "month · USD"}>
+          <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular">
             $<Counter value={kpi.revenue} format={(n) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
           </span>
-          <p className="mt-1 text-[12px] text-mute">{kpi.revenueCount} invoices cleared</p>
+          <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">{kpi.revenueCount} invoices cleared</p>
         </KpiCell>
 
-        <KpiCell index="02" label="Pending / Awaiting" hint="open balance">
-          <span className="font-mono text-[clamp(1.4rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular text-sent">
+        <KpiCell index="02" label="Pending" hint="open balance">
+          <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular text-sent">
             $<Counter value={kpi.pending} format={(n) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
           </span>
-          <p className="mt-1 text-[12px] text-mute">{kpi.pendingCount} awaiting payment</p>
+          <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">{kpi.pendingCount} awaiting payment</p>
         </KpiCell>
 
         <KpiCell
           index="03"
-          label="Overdue Amount"
-          hint="past due date"
+          label="Overdue"
+          hint="past due"
           flag={kpi.overdue > 0 ? <span className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-overdue opacity-70" /><span className="relative inline-flex h-2 w-2 rounded-full bg-overdue" /></span> : null}
         >
-          <span className="font-mono text-[clamp(1.4rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular text-overdue">
+          <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular text-overdue">
             $<Counter value={kpi.overdue} format={(n) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
           </span>
-          <p className="mt-1 text-[12px] text-mute">
+          <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">
             {kpi.overdueCount > 0 ? `${kpi.overdueCount} invoices past due` : "nothing past due"}
           </p>
         </KpiCell>
 
         <KpiCell index="04" label="Invoices Sent" hint="all time">
-          <span className="font-mono text-[clamp(1.4rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular">
+          <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular">
             <Counter value={kpi.sentCount} format={(n) => String(Math.round(n))} />
           </span>
-          <p className="mt-1 text-[12px] text-mute">
+          <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">
             avg turnaround <span className="font-mono font-semibold text-ink">{kpi.avg.toFixed(1)}d</span>
           </p>
         </KpiCell>
@@ -224,7 +243,7 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
       {/* ------------------------------------------------- ledger + desk rail */}
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
         <section className="min-w-0 overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
-          <div className="flex flex-wrap items-center justify-between gap-3 px-5 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 pt-4 sm:px-5">
             <div>
               <Micro>Invoice Ledger</Micro>
               <p className="mt-1 text-sm font-bold">
@@ -238,7 +257,7 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
                   <button
                     key={f.key}
                     onClick={() => setFilter(f.key)}
-                    className={`relative rounded-md px-3 py-1.5 text-[12px] font-bold transition ${
+                    className={`relative rounded-md px-2.5 py-1.5 text-[11.5px] font-bold transition sm:px-3 sm:text-[12px] ${
                       active ? "text-white" : "text-mute hover:text-ink"
                     }`}
                   >
@@ -256,15 +275,93 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
             </div>
           </div>
 
-          <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[1020px] border-collapse text-left">
+          {/* --------------------------------------- Mobile Card List (< md) */}
+          <div className="mt-3 divide-y divide-hair border-t border-hair md:hidden">
+            {rows.map((inv) => {
+              const c = clientOf(inv.client_id);
+              const t = totalsOf(inv);
+              const isHot = highlight === inv.id;
+              return (
+                <div
+                  key={inv.id}
+                  className={`space-y-3 p-4 transition-colors ${isHot ? "bg-noteA/60" : "bg-white"}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <span className="font-mono text-[13px] font-bold tracking-tight">{inv.id}</span>
+                      <span className="mt-0.5 block font-mono text-[10.5px] text-mute">
+                        Issued {fmtDate(inv.created_at)} · Due {fmtDate(inv.due_date)} ({dueLabel(inv)})
+                      </span>
+                    </div>
+                    <StatusPill status={inv.status} compact />
+                  </div>
+
+                  <div className="flex items-baseline justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate text-[14px] font-bold">{c?.name ?? "—"}</p>
+                      <p className="truncate text-[12px] text-mute">{c?.company}</p>
+                      {c?.phone && <p className="font-mono text-[11px] text-mute">{c.phone}</p>}
+                    </div>
+                    <div className="shrink-0 text-right">
+                      <span className="font-mono text-[16px] font-bold tabular">{money(t.total, inv.currency)}</span>
+                      <span className="block font-mono text-[10px] text-mute">
+                        {inv.currency}
+                        {inv.tax_rate > 0 ? ` · tax ${inv.tax_rate}%` : ""}
+                      </span>
+                    </div>
+                  </div>
+
+                  {inv.project_context && (
+                    <p className="truncate text-[12.5px] text-ink/80">{inv.project_context}</p>
+                  )}
+                  <p className="font-mono text-[11px] text-mute">{itemsSummary(inv.line_items)}</p>
+
+                  <div className="grid grid-cols-4 gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => onDownloadPdf(inv)}
+                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                    >
+                      <FileDown size={13} /> PDF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onBreakdown(inv)}
+                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                    >
+                      <Eye size={13} /> Details
+                    </button>
+                    <button
+                      type="button"
+                      disabled={inv.status === "paid"}
+                      onClick={() => onMarkPaid(inv.id)}
+                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink disabled:opacity-35"
+                    >
+                      <Check size={13} /> Paid
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onResend(inv)}
+                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                    >
+                      <RefreshCw size={13} /> Send
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* --------------------------------------- Desktop Table (>= md) */}
+          <div className="mt-4 hidden overflow-x-auto md:block">
+            <table className="w-full min-w-[760px] border-collapse text-left">
               <thead>
                 <tr className="border-b-2 border-ink">
-                  {["Invoice", "Client / Company", "Project Context", "Line Items", "Amount", "Due", "Status", ""].map(
+                  {["Invoice", "Client / Company", "Project Context", "Line Items", "Amount", "Due", "Status", "Actions"].map(
                     (h, i) => (
                       <th
                         key={h + i}
-                        className={`px-5 pb-2.5 ${i === 4 ? "text-right" : ""} ${i === 7 ? "pr-4 text-right" : ""}`}
+                        className={`px-3.5 pb-2.5 ${i === 4 ? "text-right" : ""} ${i === 7 ? "pr-4 text-right" : ""}`}
                       >
                         <Micro>{h}</Micro>
                       </th>
@@ -289,30 +386,30 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
                           isHot ? "bg-noteA/60" : "hover:bg-paper/80"
                         }`}
                       >
-                        <td className="px-5 py-3.5">
+                        <td className="whitespace-nowrap px-3.5 py-3.5">
                           <span className="font-mono text-[12.5px] font-bold tracking-tight">{inv.id}</span>
                           <span className="mt-1 block font-mono text-[10px] text-mute">{fmtDate(inv.created_at)}</span>
                         </td>
-                        <td className="px-5 py-3.5">
+                        <td className="px-3.5 py-3.5">
                           <span className="block text-[13.5px] font-bold leading-tight">{c?.name ?? "—"}</span>
                           <span className="block text-[11.5px] text-mute">{c?.company ?? ""}</span>
                         </td>
-                        <td className="max-w-[240px] px-5 py-3.5">
+                        <td className="max-w-[180px] px-3.5 py-3.5">
                           <span className="block truncate text-[13px] text-ink/80" title={inv.project_context}>
                             {inv.project_context}
                           </span>
                         </td>
-                        <td className="px-5 py-3.5">
+                        <td className="px-3.5 py-3.5">
                           <span className="font-mono text-[11.5px] text-mute">{itemsSummary(inv.line_items)}</span>
                         </td>
-                        <td className="px-5 py-3.5 text-right">
+                        <td className="whitespace-nowrap px-3.5 py-3.5 text-right">
                           <span className="font-mono text-[14px] font-bold tabular">{money(t.total, inv.currency)}</span>
                           <span className="mt-0.5 block font-mono text-[10px] text-mute">
                             {inv.currency}
                             {inv.tax_rate > 0 ? ` · tax ${inv.tax_rate}%` : ""}
                           </span>
                         </td>
-                        <td className="px-5 py-3.5">
+                        <td className="whitespace-nowrap px-3.5 py-3.5">
                           <span className="block font-mono text-[12px] tabular">{fmtDate(inv.due_date)}</span>
                           <span
                             className={`mt-0.5 block text-[10.5px] font-bold ${
@@ -322,19 +419,32 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
                             {dueLabel(inv)}
                           </span>
                         </td>
-                        <td className="px-5 py-3.5">
+                        <td className="px-3.5 py-3.5">
                           <StatusPill status={inv.status} />
                         </td>
-                        <td className="py-3.5 pr-4">
-                          <div className="flex items-center justify-end gap-1 opacity-100 transition lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
+                        <td className="whitespace-nowrap py-3.5 pr-4 pl-2">
+                          <div className="flex items-center justify-end gap-1">
                             <IconBtn
-                              title="Mark as Paid"
+                              title={`Download PDF ${inv.id}`}
+                              onClick={() => onDownloadPdf(inv)}
+                              icon={<FileDown size={15} />}
+                            />
+                            <IconBtn
+                              title={`Mark ${inv.id} as Paid`}
                               onClick={() => onMarkPaid(inv.id)}
                               disabled={inv.status === "paid"}
                               icon={<Check size={15} />}
                             />
-                            <IconBtn title="View breakdown" onClick={() => onBreakdown(inv)} icon={<Eye size={15} />} />
-                            <IconBtn title="Resend to n8n webhook" onClick={() => onResend(inv)} icon={<RefreshCw size={15} />} />
+                            <IconBtn
+                              title={`View breakdown ${inv.id}`}
+                              onClick={() => onBreakdown(inv)}
+                              icon={<Eye size={15} />}
+                            />
+                            <IconBtn
+                              title={`Resend ${inv.id} to webhook`}
+                              onClick={() => onResend(inv)}
+                              icon={<RefreshCw size={15} />}
+                            />
                           </div>
                         </td>
                       </motion.tr>
@@ -343,24 +453,24 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
                 </AnimatePresence>
               </tbody>
             </table>
-
-            {rows.length === 0 && (
-              <div className="flex flex-col items-center gap-3 px-6 py-14 text-center">
-                <div className="relative">
-                  <WheelSticker />
-                  <ScissorsSticker className="absolute -right-7 top-4" />
-                </div>
-                <p className="text-sm font-bold">No clips on this track.</p>
-                <p className="max-w-xs text-[13px] text-mute">
-                  Nothing matches “{query || FILTERS.find((f) => f.key === filter)?.label}”. Clear the filter or cut a new
-                  invoice.
-                </p>
-                <button onClick={onNew} className="mt-1 rounded-full bg-ink px-4 py-2 text-[12px] font-bold text-white">
-                  + New Invoice
-                </button>
-              </div>
-            )}
           </div>
+
+          {rows.length === 0 && (
+            <div className="flex flex-col items-center gap-3 px-6 py-14 text-center">
+              <div className="relative">
+                <WheelSticker />
+                <ScissorsSticker className="absolute -right-7 top-4" />
+              </div>
+              <p className="text-sm font-bold">No matching invoices.</p>
+              <p className="max-w-xs text-[13px] text-mute">
+                Nothing matches “{query || FILTERS.find((f) => f.key === filter)?.label}”. Clear the filter or create a new
+                invoice.
+              </p>
+              <button onClick={onNew} className="mt-1 rounded-full bg-ink px-4 py-2 text-[12px] font-bold text-white">
+                + New Invoice
+              </button>
+            </div>
+          )}
         </section>
 
         {/* ------------------------------------------------------ desk strip */}
@@ -425,25 +535,6 @@ export default function Ledger({ invoices, clients, highlight, onNew, onMarkPaid
               })}
             </ul>
           </div>
-
-          <motion.div
-            initial={{ rotate: 2.2, y: 8, opacity: 0 }}
-            animate={{ rotate: 2.2, y: 0, opacity: 1 }}
-            whileHover={{ rotate: 0, y: -4 }}
-            transition={{ type: "spring", stiffness: 240, damping: 18 }}
-            className="relative bg-noteB px-4 pb-3.5 pt-5 shadow-lift"
-          >
-            <Tape className="-top-3 right-5 rotate-3" width={58} />
-            <span className="micro text-ink/55">Rate card</span>
-            <p className="mt-1.5 font-hand text-[18px] leading-[1.3] text-ink/90">
-              Raise YT long-form to $275 in January — 4 clients grandfathered until Mar.
-            </p>
-          </motion.div>
-
-          <div className="relative hidden lg:block">
-            <Polaroid src={frame01} caption="TAKE_04 · B-ROLL" rotate={-3} className="mx-auto" />
-            <Tape className="-top-3 left-1/2 -ml-9 -rotate-3" width={72} />
-          </div>
         </aside>
       </div>
     </div>
@@ -470,15 +561,15 @@ function KpiCell({
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.45, delay: Number(index) * 0.06, ease: [0.22, 1, 0.36, 1] }}
-      className="bg-white px-5 py-4"
+      className="bg-white px-3.5 py-3.5 sm:px-5 sm:py-4"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-1.5 sm:gap-2">
         <span className="font-mono text-[10px] text-mute/70">{index}</span>
         <Micro>{label}</Micro>
         {flag}
-        <span className="ml-auto font-mono text-[9.5px] uppercase tracking-wider text-mute/70">{hint}</span>
+        <span className="ml-auto hidden font-mono text-[9.5px] uppercase tracking-wider text-mute/70 sm:inline">{hint}</span>
       </div>
-      <div className="mt-3">{children}</div>
+      <div className="mt-2.5 sm:mt-3">{children}</div>
     </motion.div>
   );
 }
@@ -546,7 +637,7 @@ function StickyNote() {
       <textarea
         value={text}
         onChange={(e) => update(e.target.value)}
-        rows={6}
+        rows={5}
         aria-label="Quick edit notes and follow-up reminders"
         placeholder="Follow-up reminders…"
         className="mt-2 w-full resize-none bg-transparent font-hand text-[19px] leading-[1.35] text-ink/90 placeholder:text-ink/35 focus:outline-none"
@@ -558,5 +649,3 @@ function StickyNote() {
     </motion.div>
   );
 }
-
-

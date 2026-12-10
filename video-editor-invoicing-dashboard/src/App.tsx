@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useState } from "react";
-import { Check, FilePlus2, LayoutList, Settings2, Users, X } from "lucide-react";
+import { Check, FileDown, FilePlus2, LayoutList, Mail, MapPin, Phone, Settings2, Users, X } from "lucide-react";
 import {
   SEED_CLIENTS,
   SEED_PRESETS,
@@ -14,12 +14,18 @@ import {
   type Preset,
 } from "./lib/data";
 import {
+  downloadClientsCsv,
+  downloadClientsExcel,
+  downloadInvoicePdf,
+} from "./lib/exporters";
+import {
   DEFAULT_WEBHOOK,
   buildPayload,
   dispatchInvoice,
   usePersistent,
+  useWebhookConfig,
   uuid,
-  type WebhookConfig,
+  validateWebhookUrl,
 } from "./lib/store";
 import Ledger from "./components/Ledger";
 import Builder from "./components/Builder";
@@ -37,17 +43,33 @@ const NAV: { key: Tab; label: string; icon: typeof LayoutList }[] = [
 const TICKS = Array.from({ length: 40 }, (_, i) => `00:${String(i).padStart(2, "0")}:00:00`);
 
 export default function App() {
-  // localStorage-backed store — swap these four lines for Supabase/Postgres hooks later.
   const [clients, setClients] = usePersistent<Client[]>("cutroom.clients", SEED_CLIENTS);
   const [presets, setPresets] = usePersistent<Preset[]>("cutroom.presets", SEED_PRESETS);
   const [invoices, setInvoices] = usePersistent<Invoice[]>("cutroom.invoices", seedInvoices);
-  const [cfg, setCfg] = usePersistent<WebhookConfig>("cutroom.webhook", DEFAULT_WEBHOOK);
+  const [cfg, setCfg] = useWebhookConfig();
 
   const [tab, setTab] = useState<Tab>("ledger");
   const [highlight, setHighlight] = useState<string | null>(null);
   const [breakdown, setBreakdown] = useState<Invoice | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [urlError, setUrlError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ id: number; tone: "ok" | "err"; title: string; body?: string } | null>(null);
+
+  // Backfill phone & address for any clients loaded from older localStorage snapshots
+  useEffect(() => {
+    const needsBackfill = clients.some((c) => !c.phone || !c.address);
+    if (!needsBackfill) return;
+    setClients((prev) =>
+      prev.map((c) => {
+        const seed = SEED_CLIENTS.find((s) => s.id === c.id);
+        return {
+          ...c,
+          phone: c.phone || seed?.phone || "+1 (555) 010-2400",
+          address: c.address || seed?.address || "Studio Billing Address",
+        };
+      }),
+    );
+  }, [clients, setClients]);
 
   useEffect(() => {
     if (!toast) return;
@@ -76,13 +98,28 @@ export default function App() {
     notify("ok", `${id} marked as paid`, "Ledger totals updated.");
   };
 
+  const handleDownloadPdf = (inv: Invoice) => {
+    const client = clients.find((c) => c.id === inv.client_id);
+    downloadInvoicePdf(inv, client);
+    notify("ok", `${inv.id}.pdf downloaded`, client ? `Billed to ${client.name}` : undefined);
+  };
+
+  const handleExportClientsCsv = () => {
+    downloadClientsCsv(clients, invoices);
+    notify("ok", "Client CSV exported", `${clients.length} client records downloaded.`);
+  };
+
+  const handleExportClientsExcel = () => {
+    downloadClientsExcel(clients, invoices);
+    notify("ok", "Client Excel file exported", `${clients.length} client records downloaded (.xls).`);
+  };
+
   const resend = async (inv: Invoice) => {
     const client = clients.find((c) => c.id === inv.client_id);
     if (!client) {
       notify("err", "Client missing", "This invoice references a deleted client.");
       return;
     }
-    notify("ok", "Re-dispatching…", `${inv.id} → ${cfg.url}`);
     const res = await dispatchInvoice(
       buildPayload({
         idempotency_key: inv.idempotency_key || uuid(),
@@ -93,10 +130,13 @@ export default function App() {
         discount: inv.discount,
         due_days: inv.due_days,
         project_context: inv.project_context,
+        billing_email: inv.billing_email,
+        billing_phone: inv.billing_phone,
+        billing_address: inv.billing_address,
       }),
       cfg,
     );
-    if (res.ok) notify("ok", `${inv.id} accepted`, res.detail || res.message);
+    if (res.ok) notify("ok", `${inv.id} dispatched`, res.detail || res.message);
     else notify("err", res.message, res.detail);
   };
 
@@ -104,8 +144,8 @@ export default function App() {
     if (r.ok && r.invoice) {
       setInvoices((prev) => [r.invoice!, ...prev]);
       setHighlight(r.invoice.id);
-      notify("ok", `${r.invoice.id} sent`, r.detail || r.message);
-      window.setTimeout(() => setTab("ledger"), 1500);
+      notify("ok", `${r.invoice.id} created`, r.detail || r.message);
+      window.setTimeout(() => setTab("ledger"), 1200);
       window.setTimeout(() => setHighlight(null), 7000);
     } else {
       notify("err", r.message, r.detail);
@@ -114,9 +154,18 @@ export default function App() {
 
   const addClient = (c: Omit<Client, "id">) => {
     const id = `cli_${String(clients.length + 1).padStart(3, "0")}_${Math.random().toString(36).slice(2, 6)}`;
-    const next = { ...c, id };
+    const next: Client = {
+      ...c,
+      id,
+      name: c.name.trim().slice(0, 120),
+      company: c.company.trim().slice(0, 120),
+      email: c.email.trim().slice(0, 160),
+      phone: c.phone.trim().slice(0, 60),
+      address: c.address.trim().slice(0, 240),
+      tax_rate: Math.min(100, Math.max(0, Number(c.tax_rate) || 0)),
+    };
     setClients((prev) => [...prev, next]);
-    notify("ok", `${c.name} saved`, "Currency & tax now autofill on every invoice.");
+    notify("ok", `${next.name} saved`, "Contact details, currency & tax now autofill on invoices.");
     return next;
   };
 
@@ -125,7 +174,7 @@ export default function App() {
   const openBuilder = () => setTab("builder");
 
   return (
-    <div className="min-h-screen bg-paper text-ink">
+    <div className="min-h-screen overflow-x-hidden bg-paper text-ink">
       <div className="dot-grid pointer-events-none fixed inset-0 z-0" aria-hidden />
 
       {/* ------------------------------------------------- timecode ruler */}
@@ -189,7 +238,10 @@ export default function App() {
             CUT/ROOM
           </span>
           <button
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setUrlError(null);
+              setSettingsOpen(true);
+            }}
             title="Webhook settings"
             aria-label="Webhook settings"
             className="flex h-11 w-11 items-center justify-center rounded-xl border border-hair text-mute transition hover:border-ink hover:text-ink"
@@ -201,7 +253,7 @@ export default function App() {
 
       {/* ------------------------------------------------------------ main */}
       <main className="relative z-10 min-h-screen pt-7 md:pl-[76px]">
-        <div className="mx-auto max-w-[1460px] px-4 py-6 pb-28 sm:px-6 md:px-8 md:py-8 md:pb-8">
+        <div className="mx-auto max-w-[1460px] px-3.5 py-5 pb-28 sm:px-6 md:px-8 md:py-8 md:pb-8">
           <AnimatePresence mode="wait">
             <motion.div
               key={tab}
@@ -218,6 +270,8 @@ export default function App() {
                   onNew={openBuilder}
                   onMarkPaid={markPaid}
                   onBreakdown={setBreakdown}
+                  onDownloadPdf={handleDownloadPdf}
+                  onExportClientsCsv={handleExportClientsCsv}
                   onResend={(i) => void resend(i)}
                 />
               )}
@@ -229,7 +283,11 @@ export default function App() {
                   cfg={cfg}
                   onAddClient={addClient}
                   onResult={handleBuilderResult}
-                  onOpenSettings={() => setSettingsOpen(true)}
+                  onDownloadDraftPdf={handleDownloadPdf}
+                  onOpenSettings={() => {
+                    setUrlError(null);
+                    setSettingsOpen(true);
+                  }}
                   onCancel={() => setTab("ledger")}
                 />
               )}
@@ -243,6 +301,8 @@ export default function App() {
                   onAddPreset={(p) => setPresets((prev) => [...prev, { ...p, id: `svc_${Date.now()}` }])}
                   onUpdatePreset={(p) => setPresets((prev) => prev.map((x) => (x.id === p.id ? p : x)))}
                   onDeletePreset={(id) => setPresets((prev) => prev.filter((x) => x.id !== id))}
+                  onExportCsv={handleExportClientsCsv}
+                  onExportExcel={handleExportClientsExcel}
                 />
               )}
             </motion.div>
@@ -250,38 +310,48 @@ export default function App() {
 
           <footer className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-hair pt-5 pb-4">
             <span className="font-mono text-[10.5px] text-mute">
-              CUT/ROOM · editor's invoicing desk · v1.0
+              CUT/ROOM · Editor&apos;s Invoicing Desk
             </span>
             <span className="font-mono text-[10.5px] text-mute">
-              n8n {cfg.demo ? "· demo mode" : `· ${cfg.url}`}
+              {cfg.demo ? "Demo mode active" : "Webhook connected"}
             </span>
           </footer>
         </div>
       </main>
 
       {/* ------------------------------------------------------ mobile nav */}
-      <nav className="fixed inset-x-0 bottom-0 z-40 flex border-t border-hair bg-white md:hidden">
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-40 flex border-t border-hair bg-white/95 backdrop-blur-sm md:hidden"
+      >
         {NAV.map(({ key, label, icon: Icon }) => {
           const active = tab === key;
           return (
             <button
               key={key}
               onClick={() => setTab(key)}
-              className={`relative flex flex-1 flex-col items-center gap-1 py-3 text-[10px] font-bold transition ${
+              aria-current={active ? "page" : undefined}
+              className={`relative flex flex-1 flex-col items-center gap-1 py-2.5 text-[11px] font-bold transition ${
                 active ? "text-white" : "text-mute"
               }`}
             >
               {active && (
-                <motion.span layoutId="mobileActive" transition={{ type: "spring", stiffness: 480, damping: 38 }} className="absolute inset-x-2 inset-y-1 rounded-lg bg-ink" />
+                <motion.span layoutId="mobileActive" transition={{ type: "spring", stiffness: 480, damping: 38 }} className="absolute inset-x-1.5 inset-y-1 rounded-lg bg-ink" />
               )}
               <Icon size={18} className="relative" strokeWidth={active ? 2.4 : 2} />
               <span className="relative">{label}</span>
             </button>
           );
         })}
-        <button onClick={() => setSettingsOpen(true)} className="relative flex flex-1 flex-col items-center gap-1 py-3 text-[10px] font-bold text-mute">
+        <button
+          onClick={() => {
+            setUrlError(null);
+            setSettingsOpen(true);
+          }}
+          className="relative flex flex-1 flex-col items-center gap-1 py-2.5 text-[11px] font-bold text-mute"
+        >
           <Settings2 size={18} />
-          <span>Setup</span>
+          <span>Settings</span>
         </button>
       </nav>
 
@@ -297,6 +367,7 @@ export default function App() {
           <Breakdown
             inv={invoices.find((i) => i.id === breakdown.id) ?? breakdown}
             client={clients.find((c) => c.id === breakdown.client_id)}
+            onDownloadPdf={() => handleDownloadPdf(invoices.find((i) => i.id === breakdown.id) ?? breakdown)}
             onResend={() => void resend(breakdown)}
             onMarkPaid={(id) => {
               markPaid(id);
@@ -307,47 +378,69 @@ export default function App() {
       </Modal>
 
       {/* --------------------------------------------------------- settings */}
-      <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} kicker="n8n outbound automation" title="Webhook Settings">
+      <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} kicker="Outbound automation" title="Webhook Settings">
         <div className="space-y-4">
           <label className="block">
-            <Label hint="POST">Webhook URL</Label>
-            <input className={`${inputCls} font-mono text-[13px]`} value={cfg.url} onChange={(e) => setCfg({ ...cfg, url: e.target.value })} />
+            <Label hint="HTTPS">Webhook URL</Label>
+            <input
+              className={`${inputCls} font-mono text-[13px]`}
+              value={cfg.url}
+              onChange={(e) => {
+                setUrlError(null);
+                setCfg({ ...cfg, url: e.target.value });
+              }}
+            />
+            {urlError && <p className="mt-1.5 text-[12px] text-overdue">{urlError}</p>}
           </label>
           <label className="block">
-            <Label hint="x-api-key">API key</Label>
+            <Label hint="session only">Webhook token (optional)</Label>
             <input
               type="password"
+              autoComplete="off"
               className={`${inputCls} font-mono text-[13px]`}
-              placeholder="sk_live_…"
+              placeholder="Held in memory for this session only"
               value={cfg.api_key}
               onChange={(e) => setCfg({ ...cfg, api_key: e.target.value })}
             />
           </label>
 
           <button
+            type="button"
             onClick={() => setCfg({ ...cfg, demo: !cfg.demo })}
             className="flex w-full items-center justify-between rounded-lg border border-hair bg-paper/70 px-4 py-3 text-left transition hover:border-ink"
           >
             <span>
               <span className="block text-[13px] font-bold">Demo mode</span>
-              <span className="block text-[12px] text-mute">Validate &amp; log the payload without hitting the network.</span>
+              <span className="block text-[12px] text-mute">Save invoices locally without calling an external webhook.</span>
             </span>
             <span className={`relative h-6 w-11 shrink-0 rounded-full transition ${cfg.demo ? "bg-ink" : "bg-hair"}`}>
               <motion.span layout transition={{ type: "spring", stiffness: 500, damping: 34 }} className={`absolute top-1 h-4 w-4 rounded-full bg-white ${cfg.demo ? "left-6" : "left-1"}`} />
             </span>
           </button>
 
-          <div className="rounded-lg bg-paper p-3 font-mono text-[11px] leading-relaxed text-mute">
-            <p>env: VITE_N8N_WEBHOOK_URL</p>
-            <p>env: VITE_N8N_API_KEY</p>
-            <p className="mt-2 text-ink/70">headers: Content-Type: application/json · x-api-key: …</p>
-          </div>
-
           <div className="flex gap-2">
-            <button onClick={() => setSettingsOpen(false)} className="flex-1 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white">
+            <button
+              type="button"
+              onClick={() => {
+                const check = validateWebhookUrl(cfg.url);
+                if (!check.valid) {
+                  setUrlError(check.reason ?? "Invalid webhook URL");
+                  return;
+                }
+                setSettingsOpen(false);
+              }}
+              className="flex-1 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white"
+            >
               Save settings
             </button>
-            <button onClick={() => setCfg(DEFAULT_WEBHOOK)} className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-mute">
+            <button
+              type="button"
+              onClick={() => {
+                setUrlError(null);
+                setCfg(DEFAULT_WEBHOOK);
+              }}
+              className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-mute"
+            >
               Reset
             </button>
           </div>
@@ -389,30 +482,68 @@ export default function App() {
 function Breakdown({
   inv,
   client,
+  onDownloadPdf,
   onResend,
   onMarkPaid,
 }: {
   inv: Invoice;
   client?: Client;
+  onDownloadPdf: () => void;
   onResend: () => void;
   onMarkPaid: (id: string) => void;
 }) {
   const t = totalsOf(inv);
+  const emailVal = inv.billing_email || client?.email || "—";
+  const phoneVal = inv.billing_phone || client?.phone || "—";
+  const addressVal = inv.billing_address || client?.address || "—";
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4 rounded-lg bg-paper p-4">
-        <div>
-          <Micro>Billed to</Micro>
-          <p className="mt-1.5 text-sm font-bold">{client?.name ?? "—"}</p>
-          <p className="text-[12.5px] text-mute">{client?.company}</p>
-          <p className="font-mono text-[11.5px] text-mute">{client?.email}</p>
+    <div className="space-y-4">
+      <div className="rounded-lg bg-paper p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <Micro>Billed to</Micro>
+            <p className="mt-1.5 text-sm font-bold">{client?.name ?? "—"}</p>
+            <p className="text-[12.5px] text-mute">{client?.company}</p>
+          </div>
+          <div className="text-left sm:text-right">
+            <StatusPill status={inv.status} />
+            <p className="mt-2 font-mono text-[11.5px] text-mute">issued {fmtDate(inv.created_at)}</p>
+            <p className="font-mono text-[11.5px] text-mute">due {fmtDate(inv.due_date)}</p>
+          </div>
         </div>
-        <div className="text-right">
-          <StatusPill status={inv.status} />
-          <p className="mt-2 font-mono text-[11.5px] text-mute">issued {fmtDate(inv.created_at)}</p>
-          <p className="font-mono text-[11.5px] text-mute">due {fmtDate(inv.due_date)}</p>
+
+        <div className="mt-3.5 grid gap-2 border-t border-hair pt-3 text-[12px]">
+          <div className="flex items-start gap-2">
+            <Mail size={13} className="mt-0.5 shrink-0 text-mute" />
+            <div>
+              <span className="micro text-mute">Email-ID: </span>
+              <span className="break-all font-mono text-ink">{emailVal}</span>
+            </div>
+          </div>
+          <div className="flex items-start gap-2">
+            <Phone size={13} className="mt-0.5 shrink-0 text-mute" />
+            <div>
+              <span className="micro text-mute">Mobile Number: </span>
+              <span className="font-mono text-ink">{phoneVal}</span>
+            </div>
+          </div>
+          <div className="flex items-start gap-2">
+            <MapPin size={13} className="mt-0.5 shrink-0 text-mute" />
+            <div>
+              <span className="micro text-mute">Address: </span>
+              <span className="text-ink">{addressVal}</span>
+            </div>
+          </div>
         </div>
       </div>
+
+      {inv.project_context && (
+        <div className="rounded-lg bg-paper px-4 py-3">
+          <Micro>Project context</Micro>
+          <p className="mt-1 text-[13px] text-ink">{inv.project_context}</p>
+        </div>
+      )}
 
       <div>
         <Micro>Line items</Micro>
@@ -452,17 +583,23 @@ function Breakdown({
         </div>
       </div>
 
-      <div className="rounded-lg bg-paper p-3">
-        <Micro>Idempotency key</Micro>
-        <p className="mt-1 break-all font-mono text-[11px] text-mute">{inv.idempotency_key}</p>
-        <p className="mt-2 break-all font-mono text-[11px] text-mute">context: {inv.project_context}</p>
-      </div>
-
-      <div className="flex gap-2">
-        <button onClick={onResend} className="flex-1 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white transition hover:bg-black">
-          Resend to n8n webhook
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <button
+          type="button"
+          onClick={onDownloadPdf}
+          className="inline-flex flex-1 items-center justify-center gap-2 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white transition hover:bg-black"
+        >
+          <FileDown size={15} /> Download PDF
         </button>
         <button
+          type="button"
+          onClick={onResend}
+          className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
+        >
+          Resend webhook
+        </button>
+        <button
+          type="button"
           onClick={() => onMarkPaid(inv.id)}
           disabled={inv.status === "paid"}
           className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-mute transition hover:text-ink disabled:opacity-40"

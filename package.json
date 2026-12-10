@@ -1,0 +1,18 @@
+{
+  "name": "invoice-automation-dashboard",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "workspaces": [
+    "video-editor-invoicing-dashboard"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=video-editor-invoicing-dashboard",
+    "build": "npm run build --workspace=video-editor-invoicing-dashboard",
+    "lint": "npm run lint --workspace=video-editor-invoicing-dashboard",
+    "preview": "npm run preview --workspace=video-editor-invoicing-dashboard"
+  },
+  "dependencies": {
+    "jspdf": "^4.2.1"
+  }
+}

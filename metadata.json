@@ -1,0 +1,5 @@
+{
+  "name": "CUT/ROOM — Editor's Invoicing Desk",
+  "description": "CUT/ROOM — invoicing & transaction desk for freelance video editors. Sends invoices to an n8n webhook.",
+  "requestFramePermissions": []
+}
