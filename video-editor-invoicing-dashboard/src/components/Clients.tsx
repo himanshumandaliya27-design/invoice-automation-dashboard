@@ -1,0 +1,281 @@
+import { AnimatePresence, motion } from "framer-motion";
+import { useState } from "react";
+import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
+import { money, type Client, type Currency, type Preset } from "../lib/data";
+import { Label, Micro, inputCls } from "./ui";
+
+interface Props {
+  clients: Client[];
+  presets: Preset[];
+  onAddClient: (c: Omit<Client, "id">) => void;
+  onUpdateClient: (c: Client) => void;
+  onDeleteClient: (id: string) => void;
+  onAddPreset: (p: Omit<Preset, "id">) => void;
+  onUpdatePreset: (p: Preset) => void;
+  onDeletePreset: (id: string) => void;
+}
+
+const CURRENCIES: Currency[] = ["USD", "INR", "EUR", "GBP"];
+
+export default function Clients({
+  clients,
+  presets,
+  onAddClient,
+  onUpdateClient,
+  onDeleteClient,
+  onAddPreset,
+  onUpdatePreset,
+  onDeletePreset,
+}: Props) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const [addingClient, setAddingClient] = useState(false);
+  const [draft, setDraft] = useState({ name: "", email: "", company: "", currency: "USD" as Currency, tax_rate: 0 });
+  const [newPreset, setNewPreset] = useState({ name: "", unit_price: 50 });
+  const [addingPreset, setAddingPreset] = useState(false);
+
+  return (
+    <div className="space-y-6">
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <Micro>Rate card & address book</Micro>
+          <h2 className="mt-1.5 text-[clamp(1.5rem,3vw,2.1rem)] font-extrabold leading-none tracking-[-0.035em]">
+            Clients &amp; Service Presets
+          </h2>
+          <p className="mt-2 max-w-lg text-sm text-mute">
+            Keep these sharp and the 15-second builder stays a 15-second builder — every future invoice inherits the
+            currency, tax rate and menu price.
+          </p>
+        </div>
+        <span className="rounded-md border border-hair bg-white px-3 py-2 font-mono text-[11.5px] text-mute">
+          {clients.length} clients · {presets.length} presets
+        </span>
+      </header>
+
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+        {/* -------------------------------------------------------- clients */}
+        <section className="overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
+          <div className="flex items-center justify-between border-b-2 border-ink px-5 py-3.5">
+            <Micro>Saved clients</Micro>
+            <button
+              onClick={() => setAddingClient((v) => !v)}
+              className="flex items-center gap-1.5 rounded-full bg-ink px-3.5 py-1.5 text-[12px] font-bold text-white transition hover:bg-black"
+            >
+              {addingClient ? <X size={13} /> : <Plus size={13} />} {addingClient ? "Cancel" : "Add client"}
+            </button>
+          </div>
+
+          <AnimatePresence initial={false}>
+            {addingClient && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                className="overflow-hidden border-b border-hair bg-paper/70"
+              >
+                <div className="grid gap-3 p-5 sm:grid-cols-2">
+                  <label className="block">
+                    <Label>Contact name</Label>
+                    <input className={inputCls} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Alex Rivera" />
+                  </label>
+                  <label className="block">
+                    <Label>Company</Label>
+                    <input className={inputCls} value={draft.company} onChange={(e) => setDraft({ ...draft, company: e.target.value })} placeholder="Rivera Media LLC" />
+                  </label>
+                  <label className="block">
+                    <Label>Email</Label>
+                    <input className={inputCls} value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} placeholder="alex@creatorstudio.com" />
+                  </label>
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="block">
+                      <Label>Currency</Label>
+                      <select className={inputCls} value={draft.currency} onChange={(e) => setDraft({ ...draft, currency: e.target.value as Currency })}>
+                        {CURRENCIES.map((c) => (
+                          <option key={c}>{c}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block">
+                      <Label hint="%">Tax</Label>
+                      <input className={`${inputCls} font-mono`} type="number" value={draft.tax_rate} onChange={(e) => setDraft({ ...draft, tax_rate: Number(e.target.value) })} />
+                    </label>
+                  </div>
+                  <button
+                    onClick={() => {
+                      if (!draft.name.trim()) return;
+                      onAddClient({
+                        name: draft.name.trim(),
+                        email: draft.email.trim() || "—",
+                        company: draft.company.trim() || "—",
+                        currency: draft.currency,
+                        tax_rate: draft.tax_rate,
+                      });
+                      setDraft({ name: "", email: "", company: "", currency: "USD", tax_rate: 0 });
+                      setAddingClient(false);
+                    }}
+                    className="rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white sm:col-span-2"
+                  >
+                    Save client
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <ul>
+            {clients.map((c, i) => {
+              const isEditing = editing === c.id;
+              return (
+                <motion.li
+                  key={c.id}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ delay: Math.min(i * 0.04, 0.3) }}
+                  className="group border-b border-hair px-5 py-4 transition-colors last:border-b-0 hover:bg-paper/60"
+                >
+                  {isEditing ? (
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <input className={inputCls} value={c.name} onChange={(e) => onUpdateClient({ ...c, name: e.target.value })} />
+                      <input className={inputCls} value={c.company} onChange={(e) => onUpdateClient({ ...c, company: e.target.value })} />
+                      <input className={inputCls} value={c.email} onChange={(e) => onUpdateClient({ ...c, email: e.target.value })} />
+                      <div className="grid grid-cols-2 gap-3">
+                        <select className={inputCls} value={c.currency} onChange={(e) => onUpdateClient({ ...c, currency: e.target.value as Currency })}>
+                          {CURRENCIES.map((cur) => (
+                            <option key={cur}>{cur}</option>
+                          ))}
+                        </select>
+                        <input className={`${inputCls} font-mono`} type="number" value={c.tax_rate} onChange={(e) => onUpdateClient({ ...c, tax_rate: Number(e.target.value) })} />
+                      </div>
+                      <div className="flex gap-2 sm:col-span-2">
+                        <button onClick={() => setEditing(null)} className="flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12.5px] font-bold text-white">
+                          <Check size={14} /> Done
+                        </button>
+                        <button onClick={() => onDeleteClient(c.id)} className="flex items-center gap-1.5 rounded-md border border-hair px-3.5 py-2 text-[12.5px] font-bold text-overdue transition hover:border-overdue">
+                          <Trash2 size={14} /> Delete
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-4">
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-ink text-[13px] font-extrabold text-white">
+                        {c.name.charAt(0)}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[14px] font-bold">{c.name}</p>
+                        <p className="truncate text-[12.5px] text-mute">
+                          {c.company} · <span className="font-mono">{c.email}</span>
+                        </p>
+                      </div>
+                      <span className="hidden shrink-0 rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-mute sm:block">
+                        {c.currency} · tax {c.tax_rate}%
+                      </span>
+                      <button
+                        onClick={() => setEditing(c.id)}
+                        aria-label={`Edit ${c.name}`}
+                        className="rounded-md p-2 text-mute transition hover:bg-white hover:text-ink"
+                      >
+                        <Pencil size={15} />
+                      </button>
+                    </div>
+                  )}
+                </motion.li>
+              );
+            })}
+          </ul>
+
+          {clients.length === 0 && (
+            <p className="px-5 py-10 text-center text-[13px] text-mute">No clients yet — add one to start invoicing.</p>
+          )}
+        </section>
+
+        {/* -------------------------------------------------------- presets */}
+        <section className="h-fit overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
+          <div className="flex items-center justify-between border-b-2 border-ink px-5 py-3.5">
+            <Micro>Service menu &amp; prices</Micro>
+            <span className="font-mono text-[10px] text-mute">USD base</span>
+          </div>
+
+          <ul>
+            {presets.map((p, i) => (
+              <motion.li
+                key={p.id}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: Math.min(i * 0.04, 0.3) }}
+                className="group flex items-center gap-3 border-b border-hair px-5 py-3.5 last:border-b-0 hover:bg-paper/60"
+              >
+                <span className="font-mono text-[10px] text-mute/70">{String(i + 1).padStart(2, "0")}</span>
+                <input
+                  value={p.name}
+                  onChange={(e) => onUpdatePreset({ ...p, name: e.target.value })}
+                  className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1.5 text-[13.5px] font-semibold transition hover:border-hair focus:border-ink focus:bg-white focus:outline-none"
+                />
+                <div className="flex shrink-0 items-center gap-1 rounded-md border border-hair bg-paper/70 px-2 py-1.5">
+                  <span className="font-mono text-[11px] text-mute">$</span>
+                  <input
+                    type="number"
+                    value={p.unit_price}
+                    onChange={(e) => onUpdatePreset({ ...p, unit_price: Number(e.target.value) })}
+                    className="w-16 bg-transparent text-right font-mono text-[13px] font-bold tabular focus:outline-none"
+                  />
+                </div>
+                <button
+                  onClick={() => onDeletePreset(p.id)}
+                  aria-label={`Delete ${p.name}`}
+                  className="rounded-md p-2 text-mute opacity-0 transition hover:text-overdue group-hover:opacity-100 focus:opacity-100"
+                >
+                  <Trash2 size={14} />
+                </button>
+              </motion.li>
+            ))}
+          </ul>
+
+          <div className="border-t border-hair bg-paper/70 p-4">
+            <AnimatePresence initial={false} mode="wait">
+              {addingPreset ? (
+                <motion.div key="form" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} className="overflow-hidden">
+                  <div className="grid gap-2 sm:grid-cols-[1fr_110px]">
+                    <input className={inputCls} placeholder="Service name" value={newPreset.name} onChange={(e) => setNewPreset({ ...newPreset, name: e.target.value })} />
+                    <div className="flex items-center gap-1 rounded-md border border-hair bg-white px-3">
+                      <span className="font-mono text-[12px] text-mute">$</span>
+                      <input type="number" value={newPreset.unit_price} onChange={(e) => setNewPreset({ ...newPreset, unit_price: Number(e.target.value) })} className="w-full bg-transparent py-2.5 font-mono text-sm font-bold tabular focus:outline-none" />
+                    </div>
+                  </div>
+                  <div className="mt-2 flex gap-2">
+                    <button
+                      onClick={() => {
+                        if (!newPreset.name.trim()) return;
+                        onAddPreset({ name: newPreset.name.trim(), unit_price: newPreset.unit_price });
+                        setNewPreset({ name: "", unit_price: 50 });
+                        setAddingPreset(false);
+                      }}
+                      className="flex-1 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white"
+                    >
+                      Add to menu
+                    </button>
+                    <button onClick={() => setAddingPreset(false)} className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-mute">
+                      Cancel
+                    </button>
+                  </div>
+                </motion.div>
+              ) : (
+                <motion.button
+                  key="btn"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setAddingPreset(true)}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-hair py-2.5 text-[13px] font-bold text-mute transition hover:border-ink hover:text-ink"
+                >
+                  <Plus size={14} /> Add service preset
+                </motion.button>
+              )}
+            </AnimatePresence>
+            <p className="mt-3 font-mono text-[10.5px] text-mute">
+              Menu total {money(presets.reduce((s, p) => s + p.unit_price, 0), "USD")}
+            </p>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
