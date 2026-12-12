@@ -1,5 +1,103 @@
 export type Currency = "USD" | "INR" | "EUR" | "GBP";
-export type Status = "sent" | "pending" | "paid" | "overdue";
+export type Status = "draft" | "sent" | "pending" | "paid" | "overdue";
+export type InvoiceLogoPosition = "center" | "top-right" | "top-left" | "bottom-right";
+export type InvoiceFontStyle = "sans" | "serif" | "mono";
+
+export interface InvoiceStyle {
+  accentColor: string;
+  paperColor: string;
+  brandName: string;
+  brandTagline: string;
+  footerNote: string;
+  fontStyle: InvoiceFontStyle;
+  logoDataUrl: string | null;
+  logoOpacity: number;
+  logoSize: number;
+  logoPosition: InvoiceLogoPosition;
+}
+
+export const DEFAULT_INVOICE_STYLE: InvoiceStyle = {
+  accentColor: "#111111",
+  paperColor: "#FFFFFF",
+  brandName: "CUT/ROOM",
+  brandTagline: "Post-production · editing & grade",
+  footerNote: "Thank you for your business.",
+  fontStyle: "sans",
+  logoDataUrl: null,
+  logoOpacity: 0.12,
+  logoSize: 52,
+  logoPosition: "center",
+};
+
+export const INVOICE_ACCENT_PRESETS: { name: string; hex: string }[] = [
+  { name: "Studio Ink", hex: "#111111" },
+  { name: "Cobalt", hex: "#2563EB" },
+  { name: "Emerald", hex: "#059669" },
+  { name: "Amber", hex: "#B45309" },
+  { name: "Crimson", hex: "#DC2626" },
+  { name: "Violet", hex: "#6D28D9" },
+];
+
+export const INVOICE_PAPER_PRESETS: { name: string; hex: string }[] = [
+  { name: "Crisp White", hex: "#FFFFFF" },
+  { name: "Warm Paper", hex: "#FAF9F6" },
+  { name: "Cool Mist", hex: "#F8FAFC" },
+  { name: "Soft Cream", hex: "#FFFDF5" },
+];
+
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export function normalizeHexColor(value: unknown, fallback: string): string {
+  if (typeof value === "string" && HEX_COLOR_RE.test(value.trim())) {
+    return value.trim().toUpperCase();
+  }
+  return fallback;
+}
+
+export function hexToRgb(hex: string): [number, number, number] {
+  const safe = normalizeHexColor(hex, "#111111").slice(1);
+  return [
+    parseInt(safe.slice(0, 2), 16),
+    parseInt(safe.slice(2, 4), 16),
+    parseInt(safe.slice(4, 6), 16),
+  ];
+}
+
+export function normalizeInvoiceStyle(partial?: Partial<InvoiceStyle> | null): InvoiceStyle {
+  const src = partial ?? {};
+  const rawLogo = typeof src.logoDataUrl === "string" && SAFE_DATA_IMAGE_RE.test(src.logoDataUrl) ? src.logoDataUrl : null;
+  const opacity = Number(src.logoOpacity);
+  const size = Number(src.logoSize);
+  const validPos: InvoiceLogoPosition[] = ["center", "top-right", "top-left", "bottom-right"];
+  const validFont: InvoiceFontStyle[] = ["sans", "serif", "mono"];
+
+  return {
+    accentColor: normalizeHexColor(src.accentColor, DEFAULT_INVOICE_STYLE.accentColor),
+    paperColor: normalizeHexColor(src.paperColor, DEFAULT_INVOICE_STYLE.paperColor),
+    brandName:
+      typeof src.brandName === "string" && src.brandName.trim()
+        ? src.brandName.trim().slice(0, 60)
+        : DEFAULT_INVOICE_STYLE.brandName,
+    brandTagline:
+      typeof src.brandTagline === "string"
+        ? src.brandTagline.trim().slice(0, 90)
+        : DEFAULT_INVOICE_STYLE.brandTagline,
+    footerNote:
+      typeof src.footerNote === "string"
+        ? src.footerNote.trim().slice(0, 140)
+        : DEFAULT_INVOICE_STYLE.footerNote,
+    fontStyle: validFont.includes(src.fontStyle as InvoiceFontStyle)
+      ? (src.fontStyle as InvoiceFontStyle)
+      : DEFAULT_INVOICE_STYLE.fontStyle,
+    logoDataUrl: rawLogo,
+    logoOpacity: Number.isFinite(opacity) ? Math.min(0.45, Math.max(0.04, opacity)) : DEFAULT_INVOICE_STYLE.logoOpacity,
+    logoSize: Number.isFinite(size) ? Math.min(85, Math.max(20, Math.round(size))) : DEFAULT_INVOICE_STYLE.logoSize,
+    logoPosition: validPos.includes(src.logoPosition as InvoiceLogoPosition)
+      ? (src.logoPosition as InvoiceLogoPosition)
+      : DEFAULT_INVOICE_STYLE.logoPosition,
+  };
+}
 
 export interface Client {
   id: string;
@@ -44,6 +142,7 @@ export interface Invoice {
   billing_email?: string;
   billing_phone?: string;
   billing_address?: string;
+  style?: InvoiceStyle;
 }
 
 /* ------------------------------------------------------------------ clients */
@@ -154,6 +253,7 @@ export function fmtShortDate(value: string) {
 }
 
 export function dueLabel(inv: Invoice) {
+  if (inv.status === "draft") return "not issued";
   const diff = Math.round((new Date(inv.due_date).getTime() - Date.now()) / DAY);
   if (inv.status === "paid") return "settled";
   if (diff < 0) return `${Math.abs(diff)}d overdue`;
@@ -192,9 +292,34 @@ export function itemsSummary(items: LineItem[]) {
 }
 
 export function nextInvoiceId(invoices: Invoice[]) {
-  const nums = invoices.map((i) => parseInt(i.id.split("-")[2] ?? "0", 10)).filter((n) => !Number.isNaN(n));
+  const nums = invoices
+    .filter((i) => i.id.startsWith("INV-"))
+    .map((i) => parseInt(i.id.split("-")[2] ?? "0", 10))
+    .filter((n) => !Number.isNaN(n));
   const next = (nums.length ? Math.max(...nums) : 0) + 1;
   return `INV-${new Date().getFullYear()}-${String(next).padStart(4, "0")}`;
+}
+
+export function nextDraftId(invoices: Invoice[]) {
+  const nums = invoices
+    .filter((i) => i.id.startsWith("DRF-"))
+    .map((i) => parseInt(i.id.split("-")[2] ?? "0", 10))
+    .filter((n) => !Number.isNaN(n));
+  const next = (nums.length ? Math.max(...nums) : 0) + 1;
+  return `DRF-${new Date().getFullYear()}-${String(next).padStart(4, "0")}`;
+}
+
+export function convertDraftToFinalInvoice(draft: Invoice, allInvoices: Invoice[], now = new Date()): Invoice {
+  const due = new Date(now.getTime() + (Number(draft.due_days) || 0) * DAY);
+  return {
+    ...draft,
+    id: nextInvoiceId(allInvoices),
+    status: "sent",
+    created_at: iso(now),
+    due_date: iso(due),
+    paid_at: undefined,
+    turnaround_days: 0,
+  };
 }
 
 /* ------------------------------------------------------------- seed data */
@@ -311,7 +436,7 @@ export interface Activity {
   time: string;
   label: string;
   meta: string;
-  tone: "sent" | "paid" | "pending" | "overdue";
+  tone: "draft" | "sent" | "paid" | "pending" | "overdue";
 }
 
 export function timecode(value: string) {
@@ -325,7 +450,15 @@ export function buildActivity(invoices: Invoice[], clients: Client[]): Activity[
   for (const inv of invoices) {
     const client = clients.find((c) => c.id === inv.client_id);
     const who = client ? client.company : inv.client_id;
-    if (inv.paid_at) {
+    if (inv.status === "draft") {
+      ev.push({
+        key: inv.id + "-draft",
+        time: inv.created_at,
+        label: `${inv.id} saved as draft`,
+        meta: who,
+        tone: "draft",
+      });
+    } else if (inv.paid_at) {
       ev.push({ key: inv.id + "-paid", time: inv.paid_at, label: `${inv.id} settled`, meta: who, tone: "paid" });
       ev.push({ key: inv.id + "-sent", time: inv.created_at, label: `${inv.id} sent`, meta: who, tone: "sent" });
     } else {

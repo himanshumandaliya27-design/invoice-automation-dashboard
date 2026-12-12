@@ -51,6 +51,7 @@ export function Counter({ value, format }: { value: number; format: (n: number) 
 /* ----------------------------------------------------------- status pills */
 
 const STATUS_STYLE: Record<Status, { label: string; fg: string; bg: string; dot: string }> = {
+  draft: { label: "Draft", fg: "text-ink/75", bg: "bg-paper ring-1 ring-inset ring-hair", dot: "bg-mute" },
   paid: { label: "Paid", fg: "text-paid", bg: "bg-paidsoft", dot: "bg-paid" },
   sent: { label: "Sent", fg: "text-sent", bg: "bg-sentsoft", dot: "bg-sent" },
   pending: { label: "Pending Approval", fg: "text-pending", bg: "bg-pendingsoft", dot: "bg-pending" },
@@ -254,7 +255,7 @@ export function Modal({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={onClose}
-            className="fixed inset-0 bg-ink/25 backdrop-blur-[2px]"
+            className="fixed inset-0 bg-ink/35"
           />
           <motion.div
             role="dialog"

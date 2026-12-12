@@ -1,10 +1,13 @@
 import { jsPDF } from "jspdf";
 import {
   fmtDate,
+  hexToRgb,
+  normalizeInvoiceStyle,
   totalsOf,
   type Client,
   type Currency,
   type Invoice,
+  type InvoiceStyle,
 } from "./data";
 
 /* --------------------------------------------------- security sanitizers */
@@ -85,7 +88,7 @@ export interface ClientExportRow {
 
 export function buildClientExportRows(clients: Client[], invoices: Invoice[]): ClientExportRow[] {
   return clients.map((c) => {
-    const clientInvoices = invoices.filter((i) => i.client_id === c.id);
+    const clientInvoices = invoices.filter((i) => i.client_id === c.id && i.status !== "draft");
     let totalBilled = 0;
     let paidAmount = 0;
     for (const inv of clientInvoices) {
@@ -223,27 +226,104 @@ export function downloadClientsExcel(clients: Client[], invoices: Invoice[]) {
 
 /* ---------------------------------------------------- invoice PDF export */
 
-export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
+function pdfFontFamily(fontStyle: InvoiceStyle["fontStyle"]): "helvetica" | "times" | "courier" {
+  if (fontStyle === "serif") return "times";
+  if (fontStyle === "mono") return "courier";
+  return "helvetica";
+}
+
+function drawPdfBackground(
+  doc: jsPDF,
+  style: InvoiceStyle,
+  pageWidth: number,
+  pageHeight: number,
+  margin: number,
+) {
+  const [bgR, bgG, bgB] = hexToRgb(style.paperColor);
+  if (style.paperColor.toUpperCase() !== "#FFFFFF") {
+    doc.setFillColor(bgR, bgG, bgB);
+    doc.rect(0, 0, pageWidth, pageHeight, "F");
+  }
+
+  // Top accent bar
+  const [acR, acG, acB] = hexToRgb(style.accentColor);
+  doc.setFillColor(acR, acG, acB);
+  doc.rect(0, 0, pageWidth, 8, "F");
+
+  // Optional background logo watermark
+  if (style.logoDataUrl) {
+    try {
+      const format = style.logoDataUrl.startsWith("data:image/jpeg") || style.logoDataUrl.startsWith("data:image/jpg")
+        ? "JPEG"
+        : "PNG";
+      const props = doc.getImageProperties(style.logoDataUrl);
+      const naturalW = props.width || 1;
+      const naturalH = props.height || 1;
+      const maxW = (pageWidth - margin * 2) * (style.logoSize / 100);
+      const maxH = pageHeight * 0.48;
+      const ratio = Math.min(maxW / naturalW, maxH / naturalH);
+      const drawW = Math.max(24, naturalW * ratio);
+      const drawH = Math.max(24, naturalH * ratio);
+
+      let x = (pageWidth - drawW) / 2;
+      let y = (pageHeight - drawH) / 2;
+      if (style.logoPosition === "top-right") {
+        x = pageWidth - margin - drawW;
+        y = 32;
+      } else if (style.logoPosition === "top-left") {
+        x = margin;
+        y = 32;
+      } else if (style.logoPosition === "bottom-right") {
+        x = pageWidth - margin - drawW;
+        y = pageHeight - 64 - drawH;
+      }
+
+      const canGState = typeof (doc as unknown as { GState?: unknown }).GState === "function"
+        && typeof (doc as unknown as { setGState?: unknown }).setGState === "function";
+      if (canGState) {
+        const GStateCtor = (doc as unknown as { GState: new (opts: { opacity: number }) => unknown }).GState;
+        const setGState = (doc as unknown as { setGState: (s: unknown) => void }).setGState.bind(doc);
+        setGState(new GStateCtor({ opacity: style.logoOpacity }));
+        doc.addImage(style.logoDataUrl, format, x, y, drawW, drawH);
+        setGState(new GStateCtor({ opacity: 1 }));
+      } else {
+        doc.addImage(style.logoDataUrl, format, x, y, drawW, drawH);
+      }
+    } catch {
+      /* gracefully skip logo if image cannot be decoded in non-browser environment */
+    }
+  }
+}
+
+export function createInvoicePdf(inv: Invoice, client?: Client, fallbackStyle?: InvoiceStyle): jsPDF {
+  const style = normalizeInvoiceStyle(inv.style ?? fallbackStyle);
+  const font = pdfFontFamily(style.fontStyle);
+  const [acR, acG, acB] = hexToRgb(style.accentColor);
+
   const doc = new jsPDF({ unit: "pt", format: "a4" });
   const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
   const margin = 48;
+
+  drawPdfBackground(doc, style, pageWidth, pageHeight, margin);
+
   let y = 54;
 
   // Brand header
-  doc.setFont("helvetica", "bold");
+  doc.setFont(font, "bold");
   doc.setFontSize(18);
-  doc.setTextColor(17, 17, 17);
-  doc.text("CUT/ROOM", margin, y);
+  doc.setTextColor(acR, acG, acB);
+  doc.text(style.brandName || "CUT/ROOM", margin, y);
 
-  doc.setFont("helvetica", "normal");
+  doc.setFont(font, "normal");
   doc.setFontSize(9.5);
   doc.setTextColor(100, 116, 139);
-  doc.text("Editor's Invoicing & Post-Production Desk", margin, y + 15);
+  doc.text(style.brandTagline || "Editor's Invoicing & Post-Production Desk", margin, y + 15);
 
   // Invoice ID & Status on right
-  doc.setFont("helvetica", "bold");
+  doc.setFont(font, "bold");
   doc.setFontSize(20);
-  doc.setTextColor(17, 17, 17);
+  doc.setTextColor(acR, acG, acB);
   doc.text(inv.id, pageWidth - margin, y, { align: "right" });
 
   doc.setFontSize(9.5);
@@ -251,25 +331,25 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
   doc.text(`STATUS: ${inv.status.toUpperCase()}`, pageWidth - margin, y + 16, { align: "right" });
 
   y += 40;
-  doc.setDrawColor(229, 231, 235);
+  doc.setDrawColor(acR, acG, acB);
   doc.setLineWidth(1);
   doc.line(margin, y, pageWidth - margin, y);
 
   // Billed To & Metadata
   y += 24;
-  doc.setFont("helvetica", "bold");
+  doc.setFont(font, "bold");
   doc.setFontSize(8.5);
   doc.setTextColor(100, 116, 139);
   doc.text("BILLED TO", margin, y);
   doc.text("INVOICE DETAILS", pageWidth - margin, y, { align: "right" });
 
   y += 16;
-  doc.setFont("helvetica", "bold");
+  doc.setFont(font, "bold");
   doc.setFontSize(12);
   doc.setTextColor(17, 17, 17);
   doc.text(client?.name || "Client", margin, y);
 
-  doc.setFont("helvetica", "normal");
+  doc.setFont(font, "normal");
   doc.setFontSize(9.5);
   doc.setTextColor(71, 85, 105);
 
@@ -296,13 +376,14 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
   y = Math.max(leftY + 20, y + 52);
 
   if (inv.project_context && inv.project_context.trim()) {
+    doc.setDrawColor(229, 231, 235);
     doc.setFillColor(250, 249, 246);
-    doc.roundedRect(margin, y, pageWidth - margin * 2, 36, 4, 4, "F");
-    doc.setFont("helvetica", "bold");
+    doc.roundedRect(margin, y, pageWidth - margin * 2, 36, 4, 4, "FD");
+    doc.setFont(font, "bold");
     doc.setFontSize(8);
     doc.setTextColor(100, 116, 139);
     doc.text("PROJECT CONTEXT", margin + 12, y + 13);
-    doc.setFont("helvetica", "normal");
+    doc.setFont(font, "normal");
     doc.setFontSize(10);
     doc.setTextColor(17, 17, 17);
     doc.text(inv.project_context.slice(0, 110), margin + 12, y + 27);
@@ -310,9 +391,9 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
   }
 
   // Table Header
-  doc.setFillColor(17, 17, 17);
+  doc.setFillColor(acR, acG, acB);
   doc.rect(margin, y, pageWidth - margin * 2, 24, "F");
-  doc.setFont("helvetica", "bold");
+  doc.setFont(font, "bold");
   doc.setFontSize(8.5);
   doc.setTextColor(255, 255, 255);
   doc.text("#", margin + 10, y + 15);
@@ -324,7 +405,7 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
   y += 24;
 
   // Table Rows
-  doc.setFont("helvetica", "normal");
+  doc.setFont(font, "normal");
   doc.setFontSize(10);
   doc.setTextColor(17, 17, 17);
 
@@ -332,11 +413,8 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
     const rowHeight = 26;
     if (y + rowHeight > 740) {
       doc.addPage();
+      drawPdfBackground(doc, style, pageWidth, pageHeight, margin);
       y = 54;
-    }
-    if (index % 2 === 1) {
-      doc.setFillColor(250, 249, 246);
-      doc.rect(margin, y, pageWidth - margin * 2, rowHeight, "F");
     }
     const lineTotal = (Number(item.quantity) || 0) * (Number(item.unit_price) || 0);
     doc.setTextColor(100, 116, 139);
@@ -345,9 +423,9 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
     doc.text((item.description || "Service").slice(0, 56), margin + 32, y + 17);
     doc.text(String(item.quantity), pageWidth - margin - 170, y + 17, { align: "right" });
     doc.text(pdfMoney(item.unit_price, inv.currency), pageWidth - margin - 85, y + 17, { align: "right" });
-    doc.setFont("helvetica", "bold");
+    doc.setFont(font, "bold");
     doc.text(pdfMoney(lineTotal, inv.currency), pageWidth - margin - 10, y + 17, { align: "right" });
-    doc.setFont("helvetica", "normal");
+    doc.setFont(font, "normal");
 
     doc.setDrawColor(229, 231, 235);
     doc.line(margin, y + rowHeight, pageWidth - margin, y + rowHeight);
@@ -360,7 +438,7 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
   const labelX = pageWidth - margin - 165;
   const valueX = pageWidth - margin - 10;
 
-  doc.setFont("helvetica", "normal");
+  doc.setFont(font, "normal");
   doc.setFontSize(10);
   doc.setTextColor(100, 116, 139);
   doc.text("Subtotal", labelX, y);
@@ -384,29 +462,30 @@ export function createInvoicePdf(inv: Invoice, client?: Client): jsPDF {
   }
 
   y += 14;
-  doc.setDrawColor(17, 17, 17);
+  doc.setDrawColor(acR, acG, acB);
   doc.setLineWidth(1.5);
   doc.line(labelX, y, pageWidth - margin, y);
 
   y += 20;
-  doc.setFont("helvetica", "bold");
+  doc.setFont(font, "bold");
   doc.setFontSize(12);
-  doc.setTextColor(17, 17, 17);
+  doc.setTextColor(acR, acG, acB);
   doc.text("TOTAL DUE", labelX, y);
   doc.setFontSize(14);
   doc.text(pdfMoney(totals.total, inv.currency), valueX, y, { align: "right" });
 
   // Footer
-  const footerY = doc.internal.pageSize.getHeight() - 40;
-  doc.setFont("helvetica", "normal");
+  const footerY = pageHeight - 40;
+  doc.setFont(font, "normal");
   doc.setFontSize(8.5);
   doc.setTextColor(148, 163, 184);
-  doc.text(`CUT/ROOM Invoice ${inv.id} · Thank you for your business.`, margin, footerY);
+  const footerText = style.footerNote || "Thank you for your business.";
+  doc.text(`${style.brandName} Invoice ${inv.id} · ${footerText}`, margin, footerY);
 
   return doc;
 }
 
-export function downloadInvoicePdf(inv: Invoice, client?: Client) {
-  const doc = createInvoicePdf(inv, client);
+export function downloadInvoicePdf(inv: Invoice, client?: Client, fallbackStyle?: InvoiceStyle) {
+  const doc = createInvoicePdf(inv, client, fallbackStyle);
   doc.save(`${sanitizeFilename(inv.id)}.pdf`);
 }

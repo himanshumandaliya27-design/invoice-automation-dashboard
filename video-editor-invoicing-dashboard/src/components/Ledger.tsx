@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useMemo, useRef, useState } from "react";
-import { Check, Download, Eye, FileDown, Plus, RefreshCw, Search } from "lucide-react";
+import { Check, Download, Eye, FileDown, FilePenLine, Plus, RefreshCw, Search, Send, Trash2 } from "lucide-react";
 import {
   DEFAULT_NOTE,
   buildActivity,
@@ -35,6 +35,7 @@ const usd = (n: number, c: string) => n * (FX[c] ?? 1);
 
 const FILTERS: { key: "all" | Status; label: string }[] = [
   { key: "all", label: "All" },
+  { key: "draft", label: "Drafts" },
   { key: "sent", label: "Sent" },
   { key: "pending", label: "Pending Approval" },
   { key: "paid", label: "Paid" },
@@ -51,6 +52,9 @@ interface Props {
   onDownloadPdf: (inv: Invoice) => void;
   onExportClientsCsv: () => void;
   onResend: (inv: Invoice) => void;
+  onEditDraft: (inv: Invoice) => void;
+  onConvertDraft: (inv: Invoice) => void;
+  onDeleteDraft: (id: string) => void;
 }
 
 export default function Ledger({
@@ -63,6 +67,9 @@ export default function Ledger({
   onDownloadPdf,
   onExportClientsCsv,
   onResend,
+  onEditDraft,
+  onConvertDraft,
+  onDeleteDraft,
 }: Props) {
   const [filter, setFilter] = useState<"all" | Status>("all");
   const [query, setQuery] = useState("");
@@ -70,18 +77,20 @@ export default function Ledger({
   const clientOf = (id: string) => clients.find((c) => c.id === id);
 
   const kpi = useMemo(() => {
+    const finalized = invoices.filter((i) => i.status !== "draft");
+    const drafts = invoices.filter((i) => i.status === "draft");
     const monthStart = new Date();
     monthStart.setDate(1);
     monthStart.setHours(0, 0, 0, 0);
-    let paid = invoices.filter((i) => i.status === "paid" && i.paid_at && new Date(i.paid_at) >= monthStart);
+    let paid = finalized.filter((i) => i.status === "paid" && i.paid_at && new Date(i.paid_at) >= monthStart);
     const fallback = paid.length === 0;
     if (fallback) {
       const cut = Date.now() - 30 * 86_400_000;
-      paid = invoices.filter((i) => i.status === "paid" && i.paid_at && new Date(i.paid_at).getTime() >= cut);
+      paid = finalized.filter((i) => i.status === "paid" && i.paid_at && new Date(i.paid_at).getTime() >= cut);
     }
-    const open = invoices.filter((i) => i.status === "sent" || i.status === "pending");
-    const late = invoices.filter((i) => i.status === "overdue");
-    const settled = invoices.filter((i) => i.status === "paid" && i.turnaround_days > 0);
+    const open = finalized.filter((i) => i.status === "sent" || i.status === "pending");
+    const late = finalized.filter((i) => i.status === "overdue");
+    const settled = finalized.filter((i) => i.status === "paid" && i.turnaround_days > 0);
     const avg = settled.length ? settled.reduce((s, i) => s + i.turnaround_days, 0) / settled.length : 0;
     return {
       revenue: paid.reduce((s, i) => s + usd(totalsOf(i).total, i.currency), 0),
@@ -91,7 +100,8 @@ export default function Ledger({
       pendingCount: open.length,
       overdue: late.reduce((s, i) => s + usd(totalsOf(i).total, i.currency), 0),
       overdueCount: late.length,
-      sentCount: invoices.length,
+      sentCount: finalized.length,
+      draftCount: drafts.length,
       avg,
     };
   }, [invoices]);
@@ -112,7 +122,9 @@ export default function Ledger({
   const activity = useMemo(() => buildActivity(invoices, clients), [invoices, clients]);
   const topClients = useMemo(() => {
     const map = new Map<string, number>();
-    invoices.forEach((i) => map.set(i.client_id, (map.get(i.client_id) ?? 0) + usd(totalsOf(i).total, i.currency)));
+    invoices
+      .filter((i) => i.status !== "draft")
+      .forEach((i) => map.set(i.client_id, (map.get(i.client_id) ?? 0) + usd(totalsOf(i).total, i.currency)));
     return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
   }, [invoices]);
   const topMax = topClients.length ? topClients[0][1] : 1;
@@ -151,8 +163,8 @@ export default function Ledger({
               {greeting}, Maya.
             </h1>
             <p className="mt-2 max-w-md text-sm text-mute">
-              {invoices.length} invoices on the desk — {invoices.filter((i) => i.status !== "paid").length} open,{" "}
-              {kpi.overdueCount} past due.
+              {kpi.sentCount} invoices on the desk — {kpi.pendingCount + kpi.overdueCount} open, {kpi.overdueCount} past due
+              {kpi.draftCount > 0 ? `, ${kpi.draftCount} draft${kpi.draftCount === 1 ? "" : "s"}` : ""}.
             </p>
             <div className="mt-3.5 flex flex-wrap items-center gap-3 sm:mt-4">
               <RecPill />
@@ -253,6 +265,7 @@ export default function Ledger({
             <div className="flex flex-wrap gap-1 rounded-lg bg-paper p-1">
               {FILTERS.map((f) => {
                 const active = filter === f.key;
+                const badgeCount = f.key === "draft" ? kpi.draftCount : 0;
                 return (
                   <button
                     key={f.key}
@@ -268,7 +281,10 @@ export default function Ledger({
                         className="absolute inset-0 rounded-md bg-ink"
                       />
                     )}
-                    <span className="relative">{f.label}</span>
+                    <span className="relative">
+                      {f.label}
+                      {badgeCount > 0 ? ` (${badgeCount})` : ""}
+                    </span>
                   </button>
                 );
               })}
@@ -317,35 +333,70 @@ export default function Ledger({
                   <p className="font-mono text-[11px] text-mute">{itemsSummary(inv.line_items)}</p>
 
                   <div className="grid grid-cols-4 gap-1.5 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => onDownloadPdf(inv)}
-                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
-                    >
-                      <FileDown size={13} /> PDF
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onBreakdown(inv)}
-                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
-                    >
-                      <Eye size={13} /> Details
-                    </button>
-                    <button
-                      type="button"
-                      disabled={inv.status === "paid"}
-                      onClick={() => onMarkPaid(inv.id)}
-                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink disabled:opacity-35"
-                    >
-                      <Check size={13} /> Paid
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onResend(inv)}
-                      className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
-                    >
-                      <RefreshCw size={13} /> Send
-                    </button>
+                    {inv.status === "draft" ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onEditDraft(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                        >
+                          <FilePenLine size={13} /> Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onConvertDraft(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md bg-ink px-2 py-2 text-[11.5px] font-bold text-white"
+                        >
+                          <Send size={13} /> Finalize
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onBreakdown(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                        >
+                          <Eye size={13} /> View
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteDraft(inv.id)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-overdue active:bg-hair"
+                        >
+                          <Trash2 size={13} /> Delete
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onDownloadPdf(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                        >
+                          <FileDown size={13} /> PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onBreakdown(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                        >
+                          <Eye size={13} /> Details
+                        </button>
+                        <button
+                          type="button"
+                          disabled={inv.status === "paid"}
+                          onClick={() => onMarkPaid(inv.id)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink disabled:opacity-35"
+                        >
+                          <Check size={13} /> Paid
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onResend(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                        >
+                          <RefreshCw size={13} /> Send
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               );
@@ -424,27 +475,54 @@ export default function Ledger({
                         </td>
                         <td className="whitespace-nowrap py-3.5 pr-4 pl-2">
                           <div className="flex items-center justify-end gap-1">
-                            <IconBtn
-                              title={`Download PDF ${inv.id}`}
-                              onClick={() => onDownloadPdf(inv)}
-                              icon={<FileDown size={15} />}
-                            />
-                            <IconBtn
-                              title={`Mark ${inv.id} as Paid`}
-                              onClick={() => onMarkPaid(inv.id)}
-                              disabled={inv.status === "paid"}
-                              icon={<Check size={15} />}
-                            />
-                            <IconBtn
-                              title={`View breakdown ${inv.id}`}
-                              onClick={() => onBreakdown(inv)}
-                              icon={<Eye size={15} />}
-                            />
-                            <IconBtn
-                              title={`Resend ${inv.id} to webhook`}
-                              onClick={() => onResend(inv)}
-                              icon={<RefreshCw size={15} />}
-                            />
+                            {inv.status === "draft" ? (
+                              <>
+                                <IconBtn
+                                  title={`Edit draft ${inv.id}`}
+                                  onClick={() => onEditDraft(inv)}
+                                  icon={<FilePenLine size={15} />}
+                                />
+                                <IconBtn
+                                  title={`Convert draft ${inv.id} to final invoice`}
+                                  onClick={() => onConvertDraft(inv)}
+                                  icon={<Send size={15} />}
+                                />
+                                <IconBtn
+                                  title={`View breakdown ${inv.id}`}
+                                  onClick={() => onBreakdown(inv)}
+                                  icon={<Eye size={15} />}
+                                />
+                                <IconBtn
+                                  title={`Delete draft ${inv.id}`}
+                                  onClick={() => onDeleteDraft(inv.id)}
+                                  icon={<Trash2 size={15} />}
+                                />
+                              </>
+                            ) : (
+                              <>
+                                <IconBtn
+                                  title={`Download PDF ${inv.id}`}
+                                  onClick={() => onDownloadPdf(inv)}
+                                  icon={<FileDown size={15} />}
+                                />
+                                <IconBtn
+                                  title={`Mark ${inv.id} as Paid`}
+                                  onClick={() => onMarkPaid(inv.id)}
+                                  disabled={inv.status === "paid"}
+                                  icon={<Check size={15} />}
+                                />
+                                <IconBtn
+                                  title={`View breakdown ${inv.id}`}
+                                  onClick={() => onBreakdown(inv)}
+                                  icon={<Eye size={15} />}
+                                />
+                                <IconBtn
+                                  title={`Resend ${inv.id} to webhook`}
+                                  onClick={() => onResend(inv)}
+                                  icon={<RefreshCw size={15} />}
+                                />
+                              </>
+                            )}
                           </div>
                         </td>
                       </motion.tr>
@@ -494,7 +572,9 @@ export default function Ledger({
                           ? "bg-sent"
                           : a.tone === "overdue"
                             ? "bg-overdue"
-                            : "bg-pending"
+                            : a.tone === "draft"
+                              ? "bg-mute"
+                              : "bg-pending"
                     }`}
                   />
                   <div className="min-w-0">

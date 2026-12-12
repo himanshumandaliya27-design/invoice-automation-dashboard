@@ -1,0 +1,1353 @@
+{
+  "name": "CUT/ROOM — Outbound Invoice Automation & Overdue Dunning Engine",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## LOOP 1: Outbound Invoice Engine (Hybrid Deterministic + Agentic)\n**Webhook (`POST /v1/invoice/create`) -> Idempotency & Sequence -> Deterministic Math & Tax -> AI Anomaly Audit -> Approval Gate (> $1,000 or Anomaly) -> Parallel PDF Render + Email Draft -> Gmail Delivery + Drive Archive -> Postgres Audit Upsert**\n\n- Zero LLM arithmetic: all currency math, clamping, tax, sequential numbering, dates, and HTML rendering run in deterministic JavaScript & parameterized SQL.\n- Parallel PDF + Email split preserves the `binary.data` PDF buffer through the LLM step.",
+        "height": 820,
+        "width": 4260,
+        "color": 5
+      },
+      "id": "10000000-0000-4000-8000-000000000001",
+      "name": "Sticky Note: Loop 1 — Outbound Invoice Engine",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## LOOP 2: Daily Automated Overdue Dunning Bot\n**Schedule (Daily 09:00) -> Query Unpaid Overdue Invoices -> Deterministic Dunning Tiering -> Switch (Day 1 Polite / Day 7 Firm + Archived PDF / Day 14 Owner Escalation) -> Send & Update `reminder_stage`**\n\n- Idempotent per stage (`reminder_stage`: `0 -> 1 -> 7 -> 14`) so clients never receive duplicate reminders for the same tier.",
+        "height": 1020,
+        "width": 2200,
+        "color": 2
+      },
+      "id": "20000000-0000-4000-8000-000000000001",
+      "name": "Sticky Note: Loop 2 — Daily Automated Dunning Bot",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "v1/invoice/create",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000002",
+      "name": "Webhook: Receive Invoice",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        120
+      ],
+      "webhookId": "a1b2c3d4-1111-4000-8000-000000000001",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_HEADER_AUTH_CRED_ID",
+          "name": "Invoice Webhook Header Auth (x-api-key)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  EXISTS (\n    SELECT 1\n    FROM invoices\n    WHERE idempotency_key = $1\n  ) AS already_exists,\n  (\n    SELECT COALESCE(COUNT(*), 0)::int + 1\n    FROM invoices\n    WHERE EXTRACT(YEAR FROM issue_date) = EXTRACT(YEAR FROM CURRENT_DATE)\n  ) AS next_seq;",
+        "options": {
+          "queryReplacement": "={{ [$json.body?.idempotency_key || ''] }}"
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000003",
+      "name": "DB: Check Idempotency & Next Sequence",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        120
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-duplicate-request",
+              "leftValue": "={{ $json.already_exists }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "10000000-0000-4000-8000-000000000004",
+      "name": "IF: Duplicate Request?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        520,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "10000000-0000-4000-8000-000000000005",
+      "name": "Stop: Duplicate Ignored",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        780,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const raw = $('Webhook: Receive Invoice').first().json.body;\nconst seqRow = $('DB: Check Idempotency & Next Sequence').first().json || {};\n\nif (!raw || typeof raw !== 'object') {\n  throw new Error('Invalid invoice payload: missing JSON request body.');\n}\n\nconst idempotencyKey = String(raw.idempotency_key || '').trim();\nif (!idempotencyKey) {\n  throw new Error('Invalid invoice payload: idempotency_key is required.');\n}\n\nconst client = raw.client || {};\nconst clientEmail = String(client.email || '').trim().toLowerCase();\nconst emailPattern = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\nif (!emailPattern.test(clientEmail)) {\n  throw new Error(`Invalid invoice payload: client.email \"${client.email || ''}\" is missing or malformed.`);\n}\n\nconst rawItems = raw.line_items;\nif (!Array.isArray(rawItems) || rawItems.length === 0) {\n  throw new Error('Invalid invoice payload: line_items must be a non-empty array.');\n}\n\nconst round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;\n\nconst meta = raw.invoice_meta || {};\nconst currency = String(meta.currency || 'USD').trim().toUpperCase();\nconst taxRate = Math.max(0, Number(meta.tax_rate ?? 0));\nconst rawDiscount = Math.max(0, Number(meta.discount ?? 0));\nconst dueDays = Math.max(0, Math.round(Number(meta.due_days ?? 7)));\nconst projectContext = String(meta.project_context || '').trim();\n\nif (!Number.isFinite(taxRate) || !Number.isFinite(rawDiscount) || !Number.isFinite(dueDays)) {\n  throw new Error('Invalid invoice payload: tax_rate, discount, and due_days must be finite numbers.');\n}\n\nconst fmtCurrency = (amount) => {\n  try {\n    return new Intl.NumberFormat('en-US', {\n      style: 'currency',\n      currency,\n      minimumFractionDigits: 2,\n      maximumFractionDigits: 2,\n    }).format(amount);\n  } catch {\n    return `${currency} ${amount.toFixed(2)}`;\n  }\n};\n\nconst normalizedItems = rawItems.map((item, idx) => {\n  const description = String(item?.description || '').trim();\n  const quantity = Number(item?.quantity);\n  const unitPrice = Number(item?.unit_price);\n  if (!description) {\n    throw new Error(`Invalid line item at index ${idx}: description is required.`);\n  }\n  if (!Number.isFinite(quantity) || quantity <= 0) {\n    throw new Error(`Invalid line item \"${description}\": quantity must be greater than 0.`);\n  }\n  if (!Number.isFinite(unitPrice) || unitPrice < 0) {\n    throw new Error(`Invalid line item \"${description}\": unit_price must be a non-negative number.`);\n  }\n  const lineTotal = round2(quantity * unitPrice);\n  return {\n    description,\n    quantity,\n    unit_price: round2(unitPrice),\n    line_total: lineTotal,\n    unit_price_formatted: fmtCurrency(round2(unitPrice)),\n    line_total_formatted: fmtCurrency(lineTotal),\n  };\n});\n\nconst subtotal = round2(normalizedItems.reduce((sum, i) => sum + i.line_total, 0));\nconst discount = round2(Math.min(rawDiscount, subtotal));\nconst taxableAmount = round2(subtotal - discount);\nconst taxAmount = round2(taxableAmount * (taxRate / 100));\nconst grandTotal = round2(taxableAmount + taxAmount);\nconst discountPct = subtotal > 0 ? round2((discount / subtotal) * 100) : 0;\n\nconst now = new Date();\nconst toIsoDate = (d) => d.toISOString().slice(0, 10);\nconst issueDate = toIsoDate(now);\nconst dueDateObj = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + dueDays));\nconst dueDate = toIsoDate(dueDateObj);\n\nconst year = now.getUTCFullYear();\nconst nextSeq = Math.max(1, parseInt(String(seqRow.next_seq ?? 1), 10) || 1);\nconst invoiceNumber = `INV-${year}-${String(nextSeq).padStart(4, '0')}`;\n\nconst sha256Hex = (input) => {\n  const bytes = [];\n  for (let i = 0; i < input.length; i++) {\n    let code = input.charCodeAt(i);\n    if (code < 0x80) bytes.push(code);\n    else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));\n    else bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));\n  }\n  const bitLen = bytes.length * 8;\n  bytes.push(0x80);\n  while ((bytes.length % 64) !== 56) bytes.push(0);\n  for (let i = 7; i >= 0; i--) bytes.push((bitLen / Math.pow(2, i * 8)) & 0xff);\n\n  const K = [\n    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,\n    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,\n    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,\n    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,\n    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,\n    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2\n  ];\n  let H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n\n  for (let offset = 0; offset < bytes.length; offset += 64) {\n    const W = new Array(64);\n    for (let i = 0; i < 16; i++) {\n      W[i] = (bytes[offset + i * 4] << 24) | (bytes[offset + i * 4 + 1] << 16) | (bytes[offset + i * 4 + 2] << 8) | bytes[offset + i * 4 + 3];\n    }\n    for (let i = 16; i < 64; i++) {\n      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);\n      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);\n      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;\n    }\n    let [a, b, c, d, e, f, g, h] = H;\n    for (let i = 0; i < 64; i++) {\n      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);\n      const ch = (e & f) ^ (~e & g);\n      const temp1 = (h + S1 + ch + K[i] + W[i]) | 0;\n      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);\n      const maj = (a & b) ^ (a & c) ^ (b & c);\n      const temp2 = (S0 + maj) | 0;\n      h = g; g = f; f = e; e = (d + temp1) | 0; d = c; c = b; b = a; a = (temp1 + temp2) | 0;\n    }\n    H = [(H[0] + a) | 0, (H[1] + b) | 0, (H[2] + c) | 0, (H[3] + d) | 0, (H[4] + e) | 0, (H[5] + f) | 0, (H[6] + g) | 0, (H[7] + h) | 0];\n  }\n  return H.map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('');\n};\n\nconst dedupeInput = `${clientEmail}|${grandTotal.toFixed(2)}|${issueDate}`;\nconst dedupeHash = sha256Hex(dedupeInput);\n\nconst clientName = String(client.name || '').trim() || clientEmail.split('@')[0];\nconst clientCompany = String(client.company || '').trim();\nconst clientSlug = (clientCompany || clientName)\n  .toLowerCase()\n  .replace(/[^a-z0-9]+/g, '-')\n  .replace(/^-+|-+$/g, '') || 'client';\n\nreturn [\n  {\n    json: {\n      idempotency_key: idempotencyKey,\n      invoice_number: invoiceNumber,\n      dedupe_hash: dedupeHash,\n      client: {\n        client_id: String(client.client_id || '').trim(),\n        name: clientName,\n        email: clientEmail,\n        company: clientCompany,\n      },\n      client_slug: clientSlug,\n      project_context: projectContext,\n      line_items: normalizedItems,\n      currency,\n      subtotal,\n      discount,\n      discount_pct: discountPct,\n      taxable_amount: taxableAmount,\n      tax_rate: taxRate,\n      tax_amount: taxAmount,\n      grand_total: grandTotal,\n      subtotal_formatted: fmtCurrency(subtotal),\n      discount_formatted: fmtCurrency(discount),\n      taxable_amount_formatted: fmtCurrency(taxableAmount),\n      tax_amount_formatted: fmtCurrency(taxAmount),\n      grand_total_formatted: fmtCurrency(grandTotal),\n      due_days: dueDays,\n      issue_date: issueDate,\n      due_date: dueDate,\n    },\n  },\n];"
+      },
+      "id": "10000000-0000-4000-8000-000000000006",
+      "name": "Code: Deterministic Math & Normalization",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "id"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a financial operations anomaly auditor for a freelance professional video editor.\nReview the provided pre-calculated invoice JSON and detect operational anomalies ONLY. Never recalculate or question the arithmetic totals.\nFlag anomalies if ANY of the following apply:\n1. Missing client company name or missing/vague project_context.\n2. Unusually high discount (discount_pct > 30%).\n3. Suspiciously high or low unit prices for professional video editing (e.g., $0 unit price, under $10 for an edit, or over $5,000 for a single standard edit unit without clear context).\n4. Duplicate line items with identical descriptions.\n\nReturn ONLY a strict JSON object with these exact keys:\n{\n  \"anomaly_detected\": boolean,\n  \"risk_level\": \"low\" | \"medium\" | \"high\",\n  \"reason\": string\n}\nIf no anomalies exist, return anomaly_detected: false, risk_level: \"low\", and a short confirmation reason."
+            },
+            {
+              "role": "user",
+              "content": "={{ JSON.stringify($json) }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {
+          "temperature": 0.1
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000007",
+      "name": "AI: Anomaly & Validation Agent",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        1040,
+        120
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_OPENAI_CRED_ID",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-high-value",
+              "leftValue": "={{ $('Code: Deterministic Math & Normalization').first().json.grand_total }}",
+              "rightValue": 1000,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            },
+            {
+              "id": "cond-ai-anomaly",
+              "leftValue": "={{ Boolean((typeof $json.message?.content === 'string' ? JSON.parse($json.message.content) : ($json.message?.content || $json)).anomaly_detected) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "id": "10000000-0000-4000-8000-000000000008",
+      "name": "IF: High Value or Anomaly?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1300,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO invoices (\n  invoice_number,\n  idempotency_key,\n  dedupe_hash,\n  client_id,\n  client_name,\n  client_email,\n  client_company,\n  project_context,\n  line_items,\n  currency,\n  subtotal,\n  discount,\n  tax_rate,\n  tax_amount,\n  grand_total,\n  issue_date,\n  due_date,\n  status,\n  reminder_stage,\n  audit_log\n) VALUES (\n  $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10,\n  $11::numeric, $12::numeric, $13::numeric, $14::numeric, $15::numeric,\n  $16::date, $17::date, 'Pending Approval', 0,\n  jsonb_build_array(\n    jsonb_build_object(\n      'event', 'pending_owner_approval',\n      'timestamp', NOW(),\n      'risk_level', $18,\n      'reason', $19\n    )\n  )\n)\nON CONFLICT (idempotency_key) DO NOTHING\nRETURNING invoice_id, invoice_number, status;",
+        "options": {
+          "queryReplacement": "={{ [\n  $('Code: Deterministic Math & Normalization').first().json.invoice_number,\n  $('Code: Deterministic Math & Normalization').first().json.idempotency_key,\n  $('Code: Deterministic Math & Normalization').first().json.dedupe_hash,\n  $('Code: Deterministic Math & Normalization').first().json.client.client_id,\n  $('Code: Deterministic Math & Normalization').first().json.client.name,\n  $('Code: Deterministic Math & Normalization').first().json.client.email,\n  $('Code: Deterministic Math & Normalization').first().json.client.company,\n  $('Code: Deterministic Math & Normalization').first().json.project_context,\n  JSON.stringify($('Code: Deterministic Math & Normalization').first().json.line_items),\n  $('Code: Deterministic Math & Normalization').first().json.currency,\n  $('Code: Deterministic Math & Normalization').first().json.subtotal,\n  $('Code: Deterministic Math & Normalization').first().json.discount,\n  $('Code: Deterministic Math & Normalization').first().json.tax_rate,\n  $('Code: Deterministic Math & Normalization').first().json.tax_amount,\n  $('Code: Deterministic Math & Normalization').first().json.grand_total,\n  $('Code: Deterministic Math & Normalization').first().json.issue_date,\n  $('Code: Deterministic Math & Normalization').first().json.due_date,\n  (typeof $('AI: Anomaly & Validation Agent').first().json.message?.content === 'string' ? JSON.parse($('AI: Anomaly & Validation Agent').first().json.message.content) : ($('AI: Anomaly & Validation Agent').first().json.message?.content || {})).risk_level || 'medium',\n  (typeof $('AI: Anomaly & Validation Agent').first().json.message?.content === 'string' ? JSON.parse($('AI: Anomaly & Validation Agent').first().json.message.content) : ($('AI: Anomaly & Validation Agent').first().json.message?.content || {})).reason || 'High-value invoice requires owner review.'\n] }}"
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000009",
+      "name": "DB: Log Pending Approval",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1560,
+        -100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "sendTo": "={{ $env.OWNER_APPROVAL_EMAIL || 'owner@cutroom.studio' }}",
+        "subject": "={{ '[Approval Required] ' + $('Code: Deterministic Math & Normalization').first().json.invoice_number + ' — ' + $('Code: Deterministic Math & Normalization').first().json.client.name + ' (' + $('Code: Deterministic Math & Normalization').first().json.grand_total_formatted + ')' }}",
+        "message": "={{ (() => {\n  const inv = $('Code: Deterministic Math & Normalization').first().json;\n  const rawAudit = $('AI: Anomaly & Validation Agent').first().json.message?.content;\n  const audit = typeof rawAudit === 'string' ? JSON.parse(rawAudit) : (rawAudit || {});\n  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n  const rows = inv.line_items.map((i) => `<li>${i.quantity}x ${esc(i.description)} — ${esc(i.line_total_formatted)}</li>`).join('');\n  return `<div style=\"font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: #111; line-height: 1.5;\">\n    <h2 style=\"margin: 0 0 12px;\">Invoice Approval Required</h2>\n    <p><strong>Invoice #:</strong> ${esc(inv.invoice_number)}<br/>\n    <strong>Client:</strong> ${esc(inv.client.name)}${inv.client.company ? ' (' + esc(inv.client.company) + ')' : ''}<br/>\n    <strong>Project:</strong> ${esc(inv.project_context || 'Not provided')}<br/>\n    <strong>Grand Total:</strong> ${esc(inv.grand_total_formatted)} (${esc(inv.currency)})<br/>\n    <strong>Due Date:</strong> ${esc(inv.due_date)}</p>\n    <p><strong>AI Audit Risk (${esc(audit.risk_level || 'medium')}):</strong> ${esc(audit.reason || 'Grand total exceeds $1,000 approval threshold.')}</p>\n    <p><strong>Line Items:</strong></p>\n    <ul>${rows}</ul>\n    <p>Choose Approve to generate the PDF and email the client, or Decline to mark this invoice Rejected.</p>\n  </div>`;\n})() }}",
+        "responseType": "approval",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "Approve & Send",
+            "buttonApprovalStyle": "primary",
+            "disapproveLabel": "Decline",
+            "buttonDisapproveStyle": "secondary"
+          }
+        },
+        "options": {}
+      },
+      "id": "10000000-0000-4000-8000-000000000010",
+      "name": "Gmail: Request Owner Approval",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1820,
+        -100
+      ],
+      "webhookId": "a1b2c3d4-1111-4000-8000-000000000002",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_GMAIL_CRED_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-owner-approved",
+              "leftValue": "={{ $json.data?.approved === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "10000000-0000-4000-8000-000000000011",
+      "name": "IF: Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2080,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE invoices\nSET\n  status = 'Rejected',\n  audit_log = COALESCE(audit_log, '[]'::jsonb) || jsonb_build_array(\n    jsonb_build_object(\n      'event', 'rejected_by_owner',\n      'timestamp', NOW()\n    )\n  )\nWHERE idempotency_key = $1\nRETURNING invoice_id, invoice_number, status;",
+        "options": {
+          "queryReplacement": "={{ [$('Code: Deterministic Math & Normalization').first().json.idempotency_key] }}"
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000012",
+      "name": "DB: Mark Rejected",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2340,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "id": "10000000-0000-4000-8000-000000000013",
+      "name": "Merge: Approved Path",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        2340,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const inv = $('Code: Deterministic Math & Normalization').first().json;\n\nconst escapeHtml = (value) =>\n  String(value ?? '')\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;')\n    .replace(/'/g, '&#39;');\n\nconst studioName = escapeHtml($env.STUDIO_NAME || 'CUT/ROOM POST-PRODUCTION');\nconst studioTagline = escapeHtml($env.STUDIO_TAGLINE || 'Editorial · Color Grade · Sound Design');\nconst studioEmail = escapeHtml($env.STUDIO_EMAIL || 'billing@cutroom.studio');\nconst paymentInstructions = escapeHtml(\n  $env.PAYMENT_INSTRUCTIONS || 'Please remit via ACH / Wire Transfer or reply to this invoice for card payment link.'\n);\n\nconst itemRows = inv.line_items\n  .map(\n    (item, idx) => `\n      <tr>\n        <td class=\"mono muted\">${String(idx + 1).padStart(2, '0')}</td>\n        <td>\n          <div class=\"item-title\">${escapeHtml(item.description)}</div>\n        </td>\n        <td class=\"mono right\">${escapeHtml(item.quantity)}</td>\n        <td class=\"mono right\">${escapeHtml(item.unit_price_formatted)}</td>\n        <td class=\"mono right strong\">${escapeHtml(item.line_total_formatted)}</td>\n      </tr>`\n  )\n  .join('');\n\nconst discountRow = inv.discount > 0\n  ? `<tr><td class=\"muted\">Discount</td><td class=\"mono right\">-${escapeHtml(inv.discount_formatted)}</td></tr>`\n  : '';\n\nconst taxRow = inv.tax_rate > 0\n  ? `<tr><td class=\"muted\">Tax (${escapeHtml(inv.tax_rate)}%)</td><td class=\"mono right\">${escapeHtml(inv.tax_amount_formatted)}</td></tr>`\n  : `<tr><td class=\"muted\">Tax (0%)</td><td class=\"mono right\">${escapeHtml(inv.tax_amount_formatted)}</td></tr>`;\n\nconst htmlContent = `<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <title>${escapeHtml(inv.invoice_number)}</title>\n  <style>\n    @page { size: A4; margin: 18mm 16mm; }\n    * { box-sizing: border-box; }\n    body {\n      margin: 0;\n      padding: 0;\n      background: #ffffff;\n      color: #111111;\n      font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Helvetica Neue', Arial, sans-serif;\n      font-size: 13px;\n      line-height: 1.55;\n      -webkit-font-smoothing: antialiased;\n    }\n    .sheet {\n      max-width: 760px;\n      margin: 0 auto;\n      border-top: 4px solid #111111;\n      padding-top: 28px;\n    }\n    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }\n    .muted { color: #666666; }\n    .strong { font-weight: 600; }\n    .right { text-align: right; }\n    .header {\n      display: flex;\n      justify-content: space-between;\n      align-items: flex-start;\n      gap: 24px;\n      padding-bottom: 24px;\n      border-bottom: 1px solid #e5e5e3;\n    }\n    .brand { font-size: 18px; font-weight: 800; letter-spacing: 0.04em; }\n    .tagline { font-size: 11px; color: #666666; margin-top: 4px; }\n    .inv-badge { text-align: right; }\n    .inv-label { font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: #666666; }\n    .inv-number { font-size: 20px; font-weight: 700; margin-top: 4px; }\n    .meta-grid {\n      display: flex;\n      justify-content: space-between;\n      gap: 32px;\n      padding: 24px 0;\n      border-bottom: 1px solid #e5e5e3;\n    }\n    .meta-col { flex: 1; }\n    .section-label {\n      font-size: 10px;\n      font-weight: 700;\n      letter-spacing: 0.14em;\n      text-transform: uppercase;\n      color: #777777;\n      margin-bottom: 8px;\n    }\n    .client-name { font-size: 15px; font-weight: 700; }\n    .meta-table { width: 100%; border-collapse: collapse; }\n    .meta-table td { padding: 3px 0; font-size: 12px; }\n    .project-box {\n      margin: 20px 0;\n      padding: 12px 14px;\n      background: #faf9f6;\n      border: 1px solid #ecebe6;\n      border-radius: 6px;\n    }\n    table.items {\n      width: 100%;\n      border-collapse: collapse;\n      margin-top: 12px;\n    }\n    table.items th {\n      text-align: left;\n      font-size: 10px;\n      letter-spacing: 0.12em;\n      text-transform: uppercase;\n      color: #666666;\n      padding: 10px 8px;\n      border-bottom: 1.5px solid #111111;\n    }\n    table.items th.right { text-align: right; }\n    table.items td {\n      padding: 12px 8px;\n      border-bottom: 1px solid #ecebe6;\n      vertical-align: top;\n    }\n    .item-title { font-weight: 500; color: #111111; }\n    .totals-wrap {\n      display: flex;\n      justify-content: flex-end;\n      margin-top: 20px;\n    }\n    table.totals { width: 290px; border-collapse: collapse; }\n    table.totals td { padding: 6px 0; font-size: 13px; }\n    table.totals tr.grand td {\n      padding-top: 12px;\n      margin-top: 6px;\n      border-top: 2px solid #111111;\n      font-size: 16px;\n      font-weight: 700;\n    }\n    .footer {\n      margin-top: 40px;\n      padding-top: 16px;\n      border-top: 1px solid #e5e5e3;\n      display: flex;\n      justify-content: space-between;\n      gap: 24px;\n      font-size: 11px;\n      color: #666666;\n    }\n  </style>\n</head>\n<body>\n  <div class=\"sheet\">\n    <div class=\"header\">\n      <div>\n        <div class=\"brand\">${studioName}</div>\n        <div class=\"tagline\">${studioTagline}</div>\n        <div class=\"tagline mono\">${studioEmail}</div>\n      </div>\n      <div class=\"inv-badge\">\n        <div class=\"inv-label\">Invoice</div>\n        <div class=\"inv-number mono\">${escapeHtml(inv.invoice_number)}</div>\n      </div>\n    </div>\n\n    <div class=\"meta-grid\">\n      <div class=\"meta-col\">\n        <div class=\"section-label\">Billed To</div>\n        <div class=\"client-name\">${escapeHtml(inv.client.name)}</div>\n        ${inv.client.company ? `<div>${escapeHtml(inv.client.company)}</div>` : ''}\n        <div class=\"mono muted\" style=\"font-size: 12px; margin-top: 4px;\">${escapeHtml(inv.client.email)}</div>\n      </div>\n      <div class=\"meta-col\">\n        <div class=\"section-label\">Invoice Details</div>\n        <table class=\"meta-table\">\n          <tr><td class=\"muted\">Issue Date</td><td class=\"mono right\">${escapeHtml(inv.issue_date)}</td></tr>\n          <tr><td class=\"muted\">Due Date</td><td class=\"mono right strong\">${escapeHtml(inv.due_date)}</td></tr>\n          <tr><td class=\"muted\">Terms</td><td class=\"mono right\">Net ${escapeHtml(inv.due_days)}</td></tr>\n          <tr><td class=\"muted\">Currency</td><td class=\"mono right\">${escapeHtml(inv.currency)}</td></tr>\n        </table>\n      </div>\n    </div>\n\n    ${inv.project_context ? `<div class=\"project-box\"><div class=\"section-label\" style=\"margin-bottom: 4px;\">Project Context</div><div>${escapeHtml(inv.project_context)}</div></div>` : ''}\n\n    <table class=\"items\">\n      <thead>\n        <tr>\n          <th style=\"width: 44px;\">#</th>\n          <th>Deliverable / Description</th>\n          <th class=\"right\" style=\"width: 68px;\">Qty</th>\n          <th class=\"right\" style=\"width: 110px;\">Unit Rate</th>\n          <th class=\"right\" style=\"width: 120px;\">Amount</th>\n        </tr>\n      </thead>\n      <tbody>\n        ${itemRows}\n      </tbody>\n    </table>\n\n    <div class=\"totals-wrap\">\n      <table class=\"totals\">\n        <tr><td class=\"muted\">Subtotal</td><td class=\"mono right\">${escapeHtml(inv.subtotal_formatted)}</td></tr>\n        ${discountRow}\n        ${taxRow}\n        <tr class=\"grand\"><td>Total Due (${escapeHtml(inv.currency)})</td><td class=\"mono right\">${escapeHtml(inv.grand_total_formatted)}</td></tr>\n      </table>\n    </div>\n\n    <div class=\"footer\">\n      <div>\n        <div class=\"section-label\" style=\"margin-bottom: 4px;\">Payment Instructions</div>\n        <div>${paymentInstructions}</div>\n      </div>\n      <div class=\"right mono\">\n        Thank you for your business.<br/>\n        ${escapeHtml(inv.invoice_number)}\n      </div>\n    </div>\n  </div>\n</body>\n</html>`;\n\nconst filename = `${inv.invoice_number}_${inv.client_slug}.pdf`;\nconst htmlBase64 = Buffer.from(htmlContent, 'utf8').toString('base64');\n\nreturn [\n  {\n    json: {\n      invoice_number: inv.invoice_number,\n      filename,\n      html_content: htmlContent,\n    },\n    binary: {\n      html_file: {\n        data: htmlBase64,\n        mimeType: 'text/html',\n        fileName: 'index.html',\n      },\n    },\n  },\n];"
+      },
+      "id": "10000000-0000-4000-8000-000000000014",
+      "name": "Code: Render Minimalist HTML Invoice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PDF_GENERATOR_URL || 'http://gotenberg:3000/forms/chromium/convert/html' }}",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "files",
+              "inputDataFieldName": "html_file"
+            },
+            {
+              "parameterType": "formData",
+              "name": "preferCssPageSize",
+              "value": "true"
+            },
+            {
+              "parameterType": "formData",
+              "name": "printBackground",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000015",
+      "name": "HTTP: Convert HTML to PDF",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2860,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "id"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a freelance professional video editor sending an invoice to a client.\nWrite a warm, concise, human email referencing the project_context, invoice_number, grand_total_formatted, and due_date. Mention that the PDF invoice is attached.\nAvoid stiff corporate cliches (no 'Please find attached', no 'I hope this email finds you well'). Never recalculate or alter any numbers.\n\nReturn ONLY a strict JSON object with these exact keys:\n{\n  \"email_subject\": string,\n  \"email_html_body\": string\n}"
+            },
+            {
+              "role": "user",
+              "content": "={{ JSON.stringify({\n  client_name: $('Code: Deterministic Math & Normalization').first().json.client.name,\n  client_company: $('Code: Deterministic Math & Normalization').first().json.client.company,\n  project_context: $('Code: Deterministic Math & Normalization').first().json.project_context,\n  invoice_number: $('Code: Deterministic Math & Normalization').first().json.invoice_number,\n  grand_total_formatted: $('Code: Deterministic Math & Normalization').first().json.grand_total_formatted,\n  due_date: $('Code: Deterministic Math & Normalization').first().json.due_date,\n  due_days: $('Code: Deterministic Math & Normalization').first().json.due_days,\n  line_items: $('Code: Deterministic Math & Normalization').first().json.line_items.map((i) => ({ description: i.description, quantity: i.quantity, line_total_formatted: i.line_total_formatted }))\n}) }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000016",
+      "name": "AI: Draft Client Email",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        2600,
+        260
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_OPENAI_CRED_ID",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "10000000-0000-4000-8000-000000000017",
+      "name": "Merge: Combine PDF & Email Draft",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        3120,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Code: Deterministic Math & Normalization').first().json.client.email }}",
+        "subject": "={{ (typeof $json.message?.content === 'string' ? JSON.parse($json.message.content) : ($json.message?.content || $json)).email_subject }}",
+        "emailType": "html",
+        "message": "={{ (typeof $json.message?.content === 'string' ? JSON.parse($json.message.content) : ($json.message?.content || $json)).email_html_body }}",
+        "options": {
+          "attachmentsUi": {
+            "attachmentsBinary": [
+              {
+                "property": "data"
+              }
+            ]
+          }
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000018",
+      "name": "Gmail: Send Invoice to Client",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3380,
+        0
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_GMAIL_CRED_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "upload",
+        "inputDataFieldName": "data",
+        "name": "={{ $('Code: Render Minimalist HTML Invoice').first().json.filename }}",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $env.GDRIVE_INVOICES_FOLDER_ID }}"
+        },
+        "options": {}
+      },
+      "id": "10000000-0000-4000-8000-000000000019",
+      "name": "Google Drive: Archive PDF",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        3380,
+        260
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "REPLACE_GDRIVE_CRED_ID",
+          "name": "Google Drive OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "10000000-0000-4000-8000-000000000020",
+      "name": "Merge: Wait for Delivery & Archive",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        3640,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO invoices (\n  invoice_number,\n  idempotency_key,\n  dedupe_hash,\n  client_id,\n  client_name,\n  client_email,\n  client_company,\n  project_context,\n  line_items,\n  currency,\n  subtotal,\n  discount,\n  tax_rate,\n  tax_amount,\n  grand_total,\n  issue_date,\n  due_date,\n  status,\n  pdf_drive_url,\n  reminder_stage,\n  audit_log\n) VALUES (\n  $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10,\n  $11::numeric, $12::numeric, $13::numeric, $14::numeric, $15::numeric,\n  $16::date, $17::date, 'Sent', $18, 0,\n  jsonb_build_array(\n    jsonb_build_object(\n      'event', 'invoice_sent',\n      'timestamp', NOW(),\n      'gmail_message_id', $19,\n      'pdf_drive_url', $18\n    )\n  )\n)\nON CONFLICT (idempotency_key) DO UPDATE SET\n  status = 'Sent',\n  pdf_drive_url = EXCLUDED.pdf_drive_url,\n  audit_log = COALESCE(invoices.audit_log, '[]'::jsonb) || EXCLUDED.audit_log\nRETURNING invoice_id, invoice_number, status, pdf_drive_url;",
+        "options": {
+          "queryReplacement": "={{ [\n  $('Code: Deterministic Math & Normalization').first().json.invoice_number,\n  $('Code: Deterministic Math & Normalization').first().json.idempotency_key,\n  $('Code: Deterministic Math & Normalization').first().json.dedupe_hash,\n  $('Code: Deterministic Math & Normalization').first().json.client.client_id,\n  $('Code: Deterministic Math & Normalization').first().json.client.name,\n  $('Code: Deterministic Math & Normalization').first().json.client.email,\n  $('Code: Deterministic Math & Normalization').first().json.client.company,\n  $('Code: Deterministic Math & Normalization').first().json.project_context,\n  JSON.stringify($('Code: Deterministic Math & Normalization').first().json.line_items),\n  $('Code: Deterministic Math & Normalization').first().json.currency,\n  $('Code: Deterministic Math & Normalization').first().json.subtotal,\n  $('Code: Deterministic Math & Normalization').first().json.discount,\n  $('Code: Deterministic Math & Normalization').first().json.tax_rate,\n  $('Code: Deterministic Math & Normalization').first().json.tax_amount,\n  $('Code: Deterministic Math & Normalization').first().json.grand_total,\n  $('Code: Deterministic Math & Normalization').first().json.issue_date,\n  $('Code: Deterministic Math & Normalization').first().json.due_date,\n  $('Google Drive: Archive PDF').first().json.webViewLink || ('https://drive.google.com/file/d/' + ($('Google Drive: Archive PDF').first().json.id || '') + '/view'),\n  $('Gmail: Send Invoice to Client').first().json.id || ''\n] }}"
+        }
+      },
+      "id": "10000000-0000-4000-8000-000000000021",
+      "name": "DB: Upsert Sent Invoice & Audit Trail",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3900,
+        120
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000002",
+      "name": "Schedule: Daily 9:00 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1080
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  invoice_id,\n  invoice_number,\n  idempotency_key,\n  client_id,\n  client_name,\n  client_email,\n  client_company,\n  project_context,\n  currency,\n  grand_total,\n  issue_date,\n  due_date,\n  status,\n  pdf_drive_url,\n  COALESCE(reminder_stage, 0) AS reminder_stage,\n  (CURRENT_DATE - due_date)::int AS days_overdue\nFROM invoices\nWHERE status IN ('Sent', 'Overdue')\n  AND due_date < CURRENT_DATE\n  AND COALESCE(reminder_stage, 0) < 14\nORDER BY due_date ASC;",
+        "options": {}
+      },
+      "id": "20000000-0000-4000-8000-000000000003",
+      "name": "DB: Query Overdue Unpaid Invoices",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        1080
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\n\nconst extractDriveFileId = (url) => {\n  const text = String(url || '').trim();\n  const pathMatch = text.match(/\\/d\\/([a-zA-Z0-9_-]+)/);\n  if (pathMatch) return pathMatch[1];\n  const queryMatch = text.match(/[?&]id=([a-zA-Z0-9_-]+)/);\n  if (queryMatch) return queryMatch[1];\n  return '';\n};\n\nconst fmtCurrency = (amount, currency) => {\n  const num = Number(amount || 0);\n  const cur = String(currency || 'USD').toUpperCase();\n  try {\n    return new Intl.NumberFormat('en-US', {\n      style: 'currency',\n      currency: cur,\n      minimumFractionDigits: 2,\n      maximumFractionDigits: 2,\n    }).format(num);\n  } catch {\n    return `${cur} ${num.toFixed(2)}`;\n  }\n};\n\nreturn items.map((item) => {\n  const row = item.json || {};\n  const daysOverdue = Number(row.days_overdue ?? 0);\n  const reminderStage = Number(row.reminder_stage ?? 0);\n\n  let action = 'skip';\n  if (daysOverdue >= 14 && reminderStage < 14) {\n    action = 'escalate_14';\n  } else if (daysOverdue >= 7 && reminderStage < 7) {\n    action = 'firm_7';\n  } else if (daysOverdue >= 1 && reminderStage < 1) {\n    action = 'polite_1';\n  }\n\n  return {\n    json: {\n      ...row,\n      days_overdue: daysOverdue,\n      reminder_stage: reminderStage,\n      grand_total_formatted: fmtCurrency(row.grand_total, row.currency),\n      pdf_drive_file_id: extractDriveFileId(row.pdf_drive_url),\n      action,\n    },\n  };\n});"
+      },
+      "id": "20000000-0000-4000-8000-000000000004",
+      "name": "Code: Determine Dunning Tier",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        1080
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-polite-1",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "polite_1",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "polite_1"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-firm-7",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "firm_7",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "firm_7"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "rule-escalate-14",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "escalate_14",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "escalate_14"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "none"
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000005",
+      "name": "Switch: Route by Dunning Tier",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        780,
+        1080
+      ]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "id"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a freelance professional video editor sending a friendly, polite first payment nudge (1+ day past due).\nKeep it brief, warm, and collaborative—assume the invoice simply slipped past a busy production schedule. Reference invoice_number, project_context, grand_total_formatted, and due_date. Never alter numbers.\n\nReturn ONLY a strict JSON object:\n{\n  \"email_subject\": string,\n  \"email_html_body\": string\n}"
+            },
+            {
+              "role": "user",
+              "content": "={{ JSON.stringify({\n  client_name: $json.client_name,\n  client_company: $json.client_company,\n  invoice_number: $json.invoice_number,\n  project_context: $json.project_context,\n  grand_total_formatted: $json.grand_total_formatted,\n  due_date: $json.due_date,\n  days_overdue: $json.days_overdue\n}) }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000006",
+      "name": "AI: Draft Friendly Reminder",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        1040,
+        760
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_OPENAI_CRED_ID",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Switch: Route by Dunning Tier').item.json.client_email }}",
+        "subject": "={{ (typeof $json.message?.content === 'string' ? JSON.parse($json.message.content) : ($json.message?.content || $json)).email_subject }}",
+        "emailType": "html",
+        "message": "={{ (typeof $json.message?.content === 'string' ? JSON.parse($json.message.content) : ($json.message?.content || $json)).email_html_body }}",
+        "options": {}
+      },
+      "id": "20000000-0000-4000-8000-000000000007",
+      "name": "Gmail: Send Reminder",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1300,
+        760
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_GMAIL_CRED_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE invoices\nSET\n  status = 'Overdue',\n  reminder_stage = 1,\n  audit_log = COALESCE(audit_log, '[]'::jsonb) || jsonb_build_array(\n    jsonb_build_object(\n      'event', 'dunning_stage_1_sent',\n      'timestamp', NOW()\n    )\n  )\nWHERE invoice_id = $1::uuid\nRETURNING invoice_id, invoice_number, status, reminder_stage;",
+        "options": {
+          "queryReplacement": "={{ [$('Switch: Route by Dunning Tier').item.json.invoice_id] }}"
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000008",
+      "name": "DB: Set Status Overdue & Stage 1",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1560,
+        760
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "id"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a freelance professional video editor sending a firm, courteous 7-day overdue payment follow-up.\nClearly state that the invoice is now 7+ days overdue, ask for a confirmed payment date, and note that a fresh copy of the PDF invoice is attached for convenience. Reference invoice_number, project_context, grand_total_formatted, due_date, and days_overdue. Never alter numbers.\n\nReturn ONLY a strict JSON object:\n{\n  \"email_subject\": string,\n  \"email_html_body\": string\n}"
+            },
+            {
+              "role": "user",
+              "content": "={{ JSON.stringify({\n  client_name: $json.client_name,\n  client_company: $json.client_company,\n  invoice_number: $json.invoice_number,\n  project_context: $json.project_context,\n  grand_total_formatted: $json.grand_total_formatted,\n  due_date: $json.due_date,\n  days_overdue: $json.days_overdue\n}) }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000009",
+      "name": "AI: Draft Firm Follow-Up",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        1040,
+        1000
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_OPENAI_CRED_ID",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.pdf_drive_file_id }}"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000010",
+      "name": "Google Drive: Download Archived PDF",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1040,
+        1220
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "REPLACE_GDRIVE_CRED_ID",
+          "name": "Google Drive OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "20000000-0000-4000-8000-000000000011",
+      "name": "Merge: Combine Firm Draft & PDF",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        1300,
+        1100
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Switch: Route by Dunning Tier').item.json.client_email }}",
+        "subject": "={{ (typeof $json.message?.content === 'string' ? JSON.parse($json.message.content) : ($json.message?.content || $json)).email_subject }}",
+        "emailType": "html",
+        "message": "={{ (typeof $json.message?.content === 'string' ? JSON.parse($json.message.content) : ($json.message?.content || $json)).email_html_body }}",
+        "options": {
+          "attachmentsUi": {
+            "attachmentsBinary": [
+              {
+                "property": "data"
+              }
+            ]
+          }
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000012",
+      "name": "Gmail: Send Firm Follow-Up with PDF",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1560,
+        1100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_GMAIL_CRED_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE invoices\nSET\n  status = 'Overdue',\n  reminder_stage = 7,\n  audit_log = COALESCE(audit_log, '[]'::jsonb) || jsonb_build_array(\n    jsonb_build_object(\n      'event', 'dunning_stage_7_sent',\n      'timestamp', NOW()\n    )\n  )\nWHERE invoice_id = $1::uuid\nRETURNING invoice_id, invoice_number, status, reminder_stage;",
+        "options": {
+          "queryReplacement": "={{ [$('Switch: Route by Dunning Tier').item.json.invoice_id] }}"
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000013",
+      "name": "DB: Set Stage 7",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1820,
+        1100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.OWNER_APPROVAL_EMAIL || 'owner@cutroom.studio' }}",
+        "subject": "={{ '[14+ Days Overdue — Personal Follow-Up] ' + $json.invoice_number + ' · ' + $json.client_name + ' (' + $json.grand_total_formatted + ')' }}",
+        "emailType": "html",
+        "message": "={{ (() => {\n  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n  return `<div style=\"font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: #111; line-height: 1.5;\">\n    <h2 style=\"margin: 0 0 12px; color: #b91c1c;\">14+ Days Overdue — Escalate Personally</h2>\n    <p>Automated reminders (Day 1 &amp; Day 7) have not cleared this invoice. Please follow up directly via phone or WhatsApp.</p>\n    <p><strong>Invoice #:</strong> ${esc($json.invoice_number)}<br/>\n    <strong>Client:</strong> ${esc($json.client_name)}${$json.client_company ? ' (' + esc($json.client_company) + ')' : ''}<br/>\n    <strong>Email:</strong> ${esc($json.client_email)}<br/>\n    <strong>Project:</strong> ${esc($json.project_context || 'N/A')}<br/>\n    <strong>Amount Due:</strong> ${esc($json.grand_total_formatted)}<br/>\n    <strong>Due Date:</strong> ${esc($json.due_date)} (${esc($json.days_overdue)} days overdue)<br/>\n    ${$json.pdf_drive_url ? '<strong>Archived PDF:</strong> <a href=\"' + esc($json.pdf_drive_url) + '\">Open in Google Drive</a>' : ''}</p>\n  </div>`;\n})() }}",
+        "options": {}
+      },
+      "id": "20000000-0000-4000-8000-000000000014",
+      "name": "Gmail: Escalate to Agency Owner",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1040,
+        1460
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_GMAIL_CRED_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE invoices\nSET\n  status = 'Overdue',\n  reminder_stage = 14,\n  audit_log = COALESCE(audit_log, '[]'::jsonb) || jsonb_build_array(\n    jsonb_build_object(\n      'event', 'dunning_stage_14_escalated',\n      'timestamp', NOW()\n    )\n  )\nWHERE invoice_id = $1::uuid\nRETURNING invoice_id, invoice_number, status, reminder_stage;",
+        "options": {
+          "queryReplacement": "={{ [$('Switch: Route by Dunning Tier').item.json.invoice_id] }}"
+        }
+      },
+      "id": "20000000-0000-4000-8000-000000000015",
+      "name": "DB: Set Stage 14",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1300,
+        1460
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_POSTGRES_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook: Receive Invoice": {
+      "main": [
+        [
+          {
+            "node": "DB: Check Idempotency & Next Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB: Check Idempotency & Next Sequence": {
+      "main": [
+        [
+          {
+            "node": "IF: Duplicate Request?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Duplicate Request?": {
+      "main": [
+        [
+          {
+            "node": "Stop: Duplicate Ignored",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Deterministic Math & Normalization",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Deterministic Math & Normalization": {
+      "main": [
+        [
+          {
+            "node": "AI: Anomaly & Validation Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: Anomaly & Validation Agent": {
+      "main": [
+        [
+          {
+            "node": "IF: High Value or Anomaly?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: High Value or Anomaly?": {
+      "main": [
+        [
+          {
+            "node": "DB: Log Pending Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Merge: Approved Path",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "DB: Log Pending Approval": {
+      "main": [
+        [
+          {
+            "node": "Gmail: Request Owner Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: Request Owner Approval": {
+      "main": [
+        [
+          {
+            "node": "IF: Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Approved?": {
+      "main": [
+        [
+          {
+            "node": "Merge: Approved Path",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DB: Mark Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge: Approved Path": {
+      "main": [
+        [
+          {
+            "node": "Code: Render Minimalist HTML Invoice",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "AI: Draft Client Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Render Minimalist HTML Invoice": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Convert HTML to PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Convert HTML to PDF": {
+      "main": [
+        [
+          {
+            "node": "Merge: Combine PDF & Email Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: Draft Client Email": {
+      "main": [
+        [
+          {
+            "node": "Merge: Combine PDF & Email Draft",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge: Combine PDF & Email Draft": {
+      "main": [
+        [
+          {
+            "node": "Gmail: Send Invoice to Client",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Google Drive: Archive PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: Send Invoice to Client": {
+      "main": [
+        [
+          {
+            "node": "Merge: Wait for Delivery & Archive",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Drive: Archive PDF": {
+      "main": [
+        [
+          {
+            "node": "Merge: Wait for Delivery & Archive",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge: Wait for Delivery & Archive": {
+      "main": [
+        [
+          {
+            "node": "DB: Upsert Sent Invoice & Audit Trail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule: Daily 9:00 AM": {
+      "main": [
+        [
+          {
+            "node": "DB: Query Overdue Unpaid Invoices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DB: Query Overdue Unpaid Invoices": {
+      "main": [
+        [
+          {
+            "node": "Code: Determine Dunning Tier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Determine Dunning Tier": {
+      "main": [
+        [
+          {
+            "node": "Switch: Route by Dunning Tier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch: Route by Dunning Tier": {
+      "main": [
+        [
+          {
+            "node": "AI: Draft Friendly Reminder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI: Draft Firm Follow-Up",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Google Drive: Download Archived PDF",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gmail: Escalate to Agency Owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: Draft Friendly Reminder": {
+      "main": [
+        [
+          {
+            "node": "Gmail: Send Reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: Send Reminder": {
+      "main": [
+        [
+          {
+            "node": "DB: Set Status Overdue & Stage 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: Draft Firm Follow-Up": {
+      "main": [
+        [
+          {
+            "node": "Merge: Combine Firm Draft & PDF",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Google Drive: Download Archived PDF": {
+      "main": [
+        [
+          {
+            "node": "Merge: Combine Firm Draft & PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge: Combine Firm Draft & PDF": {
+      "main": [
+        [
+          {
+            "node": "Gmail: Send Firm Follow-Up with PDF",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: Send Firm Follow-Up with PDF": {
+      "main": [
+        [
+          {
+            "node": "DB: Set Stage 7",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail: Escalate to Agency Owner": {
+      "main": [
+        [
+          {
+            "node": "DB: Set Stage 14",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "30000000-0000-4000-8000-000000000001",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

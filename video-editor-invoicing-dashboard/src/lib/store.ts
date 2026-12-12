@@ -38,12 +38,38 @@ export interface WebhookConfig {
   demo: boolean;
 }
 
-const envUrl = (import.meta.env?.VITE_N8N_WEBHOOK_URL as string | undefined) ?? "";
+const PRIVATE_HOST_RE =
+  /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|169\.254\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|metadata\.google\.internal)$/i;
+
+export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "Webhook URL is required." };
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return { valid: true };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return { valid: false, reason: "Only HTTPS or HTTP webhook URLs are permitted." };
+    }
+    if (PRIVATE_HOST_RE.test(parsed.hostname)) {
+      return { valid: false, reason: "Private, loopback, and internal metadata hosts are blocked." };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, reason: "Enter a valid HTTPS webhook URL or relative path." };
+  }
+}
+
+const rawEnvUrl = ((import.meta.env?.VITE_N8N_WEBHOOK_URL as string | undefined) ?? "").trim();
+const envUrlIsValid = rawEnvUrl !== "" && validateWebhookUrl(rawEnvUrl).valid;
 
 export const DEFAULT_WEBHOOK: WebhookConfig = {
-  url: envUrl || "/v1/invoice/create",
+  url: envUrlIsValid ? rawEnvUrl : "/v1/invoice/create",
   api_key: "",
-  demo: envUrl.trim() === "",
+  demo: !envUrlIsValid,
 };
 
 /**
@@ -72,9 +98,10 @@ export function useWebhookConfig() {
     }
   }, []);
 
+  const validStoredUrl = validateWebhookUrl(stored.url || "").valid;
   const cfg: WebhookConfig = {
-    url: stored.url || DEFAULT_WEBHOOK.url,
-    demo: Boolean(stored.demo),
+    url: validStoredUrl ? stored.url : DEFAULT_WEBHOOK.url,
+    demo: validStoredUrl ? Boolean(stored.demo) : true,
     api_key: apiKey,
   };
 
@@ -84,31 +111,6 @@ export function useWebhookConfig() {
   };
 
   return [cfg, setCfg] as const;
-}
-
-const PRIVATE_HOST_RE =
-  /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|169\.254\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|metadata\.google\.internal)$/i;
-
-export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: string } {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return { valid: false, reason: "Webhook URL is required." };
-  }
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    return { valid: true };
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return { valid: false, reason: "Only HTTPS or HTTP webhook URLs are permitted." };
-    }
-    if (PRIVATE_HOST_RE.test(parsed.hostname)) {
-      return { valid: false, reason: "Private, loopback, and internal metadata hosts are blocked." };
-    }
-    return { valid: true };
-  } catch {
-    return { valid: false, reason: "Enter a valid HTTPS webhook URL or relative path." };
-  }
 }
 
 export interface InvoicePayload {

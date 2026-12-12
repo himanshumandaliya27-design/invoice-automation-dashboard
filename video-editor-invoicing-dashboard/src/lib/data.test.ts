@@ -1,15 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_INVOICE_STYLE,
   SEED_CLIENTS,
+  convertDraftToFinalInvoice,
+  hexToRgb,
   itemsSummary,
   money,
+  nextDraftId,
   nextInvoiceId,
+  normalizeInvoiceStyle,
   seedInvoices,
   subtotalOf,
   totalsOf,
+  type Invoice,
 } from "./data";
 import {
+  buildClientExportRows,
   buildClientsCsv,
   buildClientsExcelXml,
   createInvoicePdf,
@@ -85,12 +92,90 @@ test("buildClientsCsv and buildClientsExcelXml export client records, contact de
   assert.ok(xml.includes("&apos;+34 911 23 45 89"));
 });
 
-test("createInvoicePdf generates a valid PDF document for an invoice", () => {
+test("draft invoice ID generation, conversion to final invoice, and export exclusion", () => {
   const invoices = seedInvoices();
-  const doc = createInvoicePdf(invoices[0], SEED_CLIENTS[0]);
+  const draftId = nextDraftId(invoices);
+  assert.match(draftId, /^DRF-\d{4}-0001$/);
+
+  const draft: Invoice = {
+    ...invoices[0],
+    id: draftId,
+    status: "draft",
+    project_context: "Season 2 Trailer Draft",
+    style: { ...DEFAULT_INVOICE_STYLE, accentColor: "#059669" },
+  };
+
+  // Draft should not inflate client export totals or nextInvoiceId
+  const withDraft = [draft, ...invoices];
+  assert.match(nextInvoiceId(withDraft), /^INV-\d{4}-0043$/);
+  assert.match(nextDraftId(withDraft), /^DRF-\d{4}-0002$/);
+
+  const baselineRow = buildClientExportRows(SEED_CLIENTS, invoices).find((r) => r.id === draft.client_id)!;
+  const withDraftRow = buildClientExportRows(SEED_CLIENTS, withDraft).find((r) => r.id === draft.client_id)!;
+  assert.equal(withDraftRow.invoice_count, baselineRow.invoice_count);
+  assert.equal(withDraftRow.total_billed, baselineRow.total_billed);
+
+  // Convert draft to final invoice
+  const converted = convertDraftToFinalInvoice(draft, withDraft);
+  assert.match(converted.id, /^INV-\d{4}-0043$/);
+  assert.equal(converted.status, "sent");
+  assert.equal(converted.project_context, "Season 2 Trailer Draft");
+  assert.equal(converted.style?.accentColor, "#059669");
+});
+
+test("normalizeInvoiceStyle and hexToRgb sanitize colors, logo URLs, and bounds", () => {
+  assert.deepEqual(hexToRgb("#2563EB"), [37, 99, 235]);
+  assert.deepEqual(hexToRgb("not-a-color"), [17, 17, 17]);
+
+  const validPng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+  const cleaned = normalizeInvoiceStyle({
+    accentColor: "#059669",
+    paperColor: "invalid",
+    logoDataUrl: validPng,
+    logoOpacity: 0.99,
+    logoSize: 150,
+    fontStyle: "serif",
+    logoPosition: "top-right",
+  });
+  assert.equal(cleaned.accentColor, "#059669");
+  assert.equal(cleaned.paperColor, "#FFFFFF");
+  assert.equal(cleaned.logoDataUrl, validPng);
+  assert.equal(cleaned.logoOpacity, 0.45);
+  assert.equal(cleaned.logoSize, 85);
+  assert.equal(cleaned.fontStyle, "serif");
+  assert.equal(cleaned.logoPosition, "top-right");
+
+  const unsafe = normalizeInvoiceStyle({
+    logoDataUrl: "javascript:alert(1)",
+  });
+  assert.equal(unsafe.logoDataUrl, null);
+});
+
+test("createInvoicePdf generates a valid PDF document with custom style and background logo", () => {
+  const invoices = seedInvoices();
+  const validPng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const customized: Invoice = {
+    ...invoices[0],
+    style: {
+      ...DEFAULT_INVOICE_STYLE,
+      accentColor: "#2563EB",
+      paperColor: "#FAF9F6",
+      brandName: "MAYA CUT STUDIO",
+      footerNote: "Payment via wire or Stripe.",
+      fontStyle: "serif",
+      logoDataUrl: validPng,
+      logoOpacity: 0.14,
+      logoSize: 48,
+      logoPosition: "center",
+    },
+  };
+  const doc = createInvoicePdf(customized, SEED_CLIENTS[0]);
   const output = doc.output();
   assert.ok(output.startsWith("%PDF-"));
-  assert.ok(output.length > 500);
+  assert.ok(output.length > 600);
 });
 
 test("validateWebhookUrl blocks unsafe schemes and private/metadata hosts", () => {

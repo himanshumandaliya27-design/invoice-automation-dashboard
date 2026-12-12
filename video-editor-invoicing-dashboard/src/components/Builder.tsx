@@ -1,20 +1,39 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, FileDown, Mail, MapPin, Phone, Plus, Send, Settings2, Sparkles, Trash2 } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  FileDown,
+  FilePenLine,
+  Mail,
+  MapPin,
+  Palette,
+  Phone,
+  Plus,
+  Save,
+  Send,
+  Settings2,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import {
   DUE_TERMS,
   fmtDate,
   money,
+  nextDraftId,
   nextInvoiceId,
+  normalizeInvoiceStyle,
   totalsOf,
   type Client,
   type Currency,
   type Invoice,
+  type InvoiceStyle,
   type LineItem,
   type Preset,
 } from "../lib/data";
 import { buildPayload, dispatchInvoice, uuid, type WebhookConfig } from "../lib/store";
 import { Counter, Label, Micro, inputCls } from "./ui";
+import InvoiceCustomizer, { InvoiceWatermarkLayer, fontClassForStyle } from "./InvoiceCustomizer";
 
 type Phase = "idle" | "sending" | "sent" | "error";
 
@@ -23,8 +42,14 @@ interface Props {
   presets: Preset[];
   invoices: Invoice[];
   cfg: WebhookConfig;
+  defaultStyle: InvoiceStyle;
+  editingDraft: Invoice | null;
+  onSaveDefaultStyle: (style: InvoiceStyle) => void;
+  onSelectDraft: (draft: Invoice | null) => void;
+  onSaveDraft: (draft: Invoice, isUpdate: boolean) => void;
+  onDeleteDraft: (id: string) => void;
   onAddClient: (c: Omit<Client, "id">) => Client;
-  onResult: (r: { ok: boolean; message: string; detail?: string; invoice?: Invoice }) => void;
+  onResult: (r: { ok: boolean; message: string; detail?: string; invoice?: Invoice; convertedFromDraftId?: string }) => void;
   onDownloadDraftPdf: (inv: Invoice) => void;
   onOpenSettings: () => void;
   onCancel: () => void;
@@ -37,13 +62,25 @@ export default function Builder({
   presets,
   invoices,
   cfg,
+  defaultStyle,
+  editingDraft,
+  onSaveDefaultStyle,
+  onSelectDraft,
+  onSaveDraft,
+  onDeleteDraft,
   onAddClient,
   onResult,
   onDownloadDraftPdf,
   onOpenSettings,
   onCancel,
 }: Props) {
-  const [clientId, setClientId] = useState(clients[0]?.id ?? "");
+  const savedDrafts = useMemo(() => invoices.filter((i) => i.status === "draft"), [invoices]);
+
+  const initialClient = editingDraft
+    ? clients.find((c) => c.id === editingDraft.client_id) ?? clients[0]
+    : clients[0];
+
+  const [clientId, setClientId] = useState(initialClient?.id ?? "");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState(false);
@@ -59,39 +96,101 @@ export default function Builder({
 
   const client = clients.find((c) => c.id === clientId);
 
-  const [billingEmail, setBillingEmail] = useState(clients[0]?.email ?? "");
-  const [billingPhone, setBillingPhone] = useState(clients[0]?.phone ?? "");
-  const [billingAddress, setBillingAddress] = useState(clients[0]?.address ?? "");
+  const [billingEmail, setBillingEmail] = useState(editingDraft?.billing_email ?? initialClient?.email ?? "");
+  const [billingPhone, setBillingPhone] = useState(editingDraft?.billing_phone ?? initialClient?.phone ?? "");
+  const [billingAddress, setBillingAddress] = useState(editingDraft?.billing_address ?? initialClient?.address ?? "");
 
-  const [currency, setCurrency] = useState<Currency>(clients[0]?.currency ?? "USD");
-  const [taxRate, setTaxRate] = useState(clients[0]?.tax_rate ?? 0);
-  const [discount, setDiscount] = useState(0);
-  const [dueDays, setDueDays] = useState(7);
-  const [context, setContext] = useState("");
+  const [currency, setCurrency] = useState<Currency>(editingDraft?.currency ?? initialClient?.currency ?? "USD");
+  const [taxRate, setTaxRate] = useState(editingDraft?.tax_rate ?? initialClient?.tax_rate ?? 0);
+  const [discount, setDiscount] = useState(editingDraft?.discount ?? 0);
+  const [dueDays, setDueDays] = useState(editingDraft?.due_days ?? 7);
+  const [context, setContext] = useState(editingDraft?.project_context ?? "");
+  const [style, setStyle] = useState<InvoiceStyle>(() => normalizeInvoiceStyle(editingDraft?.style ?? defaultStyle));
+  const [customizerOpen, setCustomizerOpen] = useState(true);
 
-  useEffect(() => {
-    if (!client) return;
-    setBillingEmail(client.email ?? "");
-    setBillingPhone(client.phone ?? "");
-    setBillingAddress(client.address ?? "");
-  }, [client?.id, client?.email, client?.phone, client?.address]);
-
-  const [items, setItems] = useState<LineItem[]>([
-    {
-      id: `li_${Date.now()}_0`,
-      description: presets[0]?.name ?? "Editing service",
-      quantity: 1,
-      unit_price: presets[0]?.unit_price ?? 0,
-      preset_id: presets[0]?.id,
-    },
-  ]);
+  const [items, setItems] = useState<LineItem[]>(() =>
+    editingDraft?.line_items?.length
+      ? editingDraft.line_items.map((li) => ({ ...li }))
+      : [
+          {
+            id: `li_${Date.now()}_0`,
+            description: presets[0]?.name ?? "Editing service",
+            quantity: 1,
+            unit_price: presets[0]?.unit_price ?? 0,
+            preset_id: presets[0]?.id,
+          },
+        ],
+  );
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
-  const [idem, setIdem] = useState(() => uuid());
+  const [idem, setIdem] = useState(() => editingDraft?.idempotency_key || uuid());
 
-  const nextId = nextInvoiceId(invoices);
+  // Sync form state whenever user switches to editing a specific draft or starts a fresh blank invoice
+  const editingKey = editingDraft?.id ?? "__new__";
+  useEffect(() => {
+    if (editingDraft) {
+      const c = clients.find((x) => x.id === editingDraft.client_id);
+      setClientId(editingDraft.client_id);
+      setBillingEmail(editingDraft.billing_email ?? c?.email ?? "");
+      setBillingPhone(editingDraft.billing_phone ?? c?.phone ?? "");
+      setBillingAddress(editingDraft.billing_address ?? c?.address ?? "");
+      setCurrency(editingDraft.currency);
+      setTaxRate(editingDraft.tax_rate);
+      setDiscount(editingDraft.discount);
+      setDueDays(editingDraft.due_days);
+      setContext(editingDraft.project_context);
+      setItems(
+        editingDraft.line_items.length
+          ? editingDraft.line_items.map((li) => ({ ...li }))
+          : [
+              {
+                id: `li_${Date.now()}_0`,
+                description: presets[0]?.name ?? "Editing service",
+                quantity: 1,
+                unit_price: presets[0]?.unit_price ?? 0,
+                preset_id: presets[0]?.id,
+              },
+            ],
+      );
+      setStyle(normalizeInvoiceStyle(editingDraft.style ?? defaultStyle));
+      setIdem(editingDraft.idempotency_key || uuid());
+      setPhase("idle");
+      setError("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingKey]);
+
+  const nextFinalId = nextInvoiceId(invoices);
+  const displayId = editingDraft ? editingDraft.id : nextFinalId;
   const totals = useMemo(() => totalsOf({ line_items: items, discount, tax_rate: taxRate }), [items, discount, taxRate]);
   const dueDate = useMemo(() => new Date(Date.now() + dueDays * 86_400_000), [dueDays]);
+
+  const resetToBlank = () => {
+    const first = clients[0];
+    onSelectDraft(null);
+    setClientId(first?.id ?? "");
+    setBillingEmail(first?.email ?? "");
+    setBillingPhone(first?.phone ?? "");
+    setBillingAddress(first?.address ?? "");
+    setCurrency(first?.currency ?? "USD");
+    setTaxRate(first?.tax_rate ?? 0);
+    setDiscount(0);
+    setDueDays(7);
+    setContext("");
+    setStyle(normalizeInvoiceStyle(defaultStyle));
+    setItems([
+      {
+        id: `li_${Date.now()}_reset`,
+        description: presets[0]?.name ?? "",
+        quantity: 1,
+        unit_price: presets[0]?.unit_price ?? 0,
+        preset_id: presets[0]?.id,
+      },
+    ]);
+    setIdem(uuid());
+    setPhase("idle");
+    setError("");
+  };
 
   const pickClient = (c: Client) => {
     setClientId(c.id);
@@ -121,25 +220,40 @@ export default function Builder({
   const removeItem = (id: string) => setItems((prev) => (prev.length > 1 ? prev.filter((i) => i.id !== id) : prev));
 
   const valid = Boolean(client) && items.some((i) => i.description.trim() && i.quantity > 0);
+  const canSaveDraft = Boolean(client);
 
-  const buildDraftInvoice = (): Invoice => ({
-    id: nextId,
-    client_id: client?.id ?? "",
-    project_context: context || "Untitled edit",
-    currency,
-    tax_rate: taxRate,
-    discount,
-    due_days: dueDays,
-    created_at: new Date().toISOString(),
-    due_date: dueDate.toISOString(),
-    status: "sent",
-    line_items: items.filter((i) => i.description.trim()).map((i) => ({ ...i })),
-    turnaround_days: 0,
-    idempotency_key: idem,
-    billing_email: billingEmail.trim() || client?.email || "—",
-    billing_phone: billingPhone.trim() || client?.phone || "—",
-    billing_address: billingAddress.trim() || client?.address || "—",
-  });
+  const buildInvoiceSnapshot = (status: "draft" | "sent"): Invoice => {
+    const cleanItems = items.filter((i) => i.description.trim()).map((i) => ({ ...i }));
+    return {
+      id: status === "draft" ? (editingDraft?.id ?? nextDraftId(invoices)) : nextFinalId,
+      client_id: client?.id ?? "",
+      project_context: context.trim() || "Untitled edit",
+      currency,
+      tax_rate: taxRate,
+      discount,
+      due_days: dueDays,
+      created_at: status === "draft" && editingDraft ? editingDraft.created_at : new Date().toISOString(),
+      due_date: dueDate.toISOString(),
+      status,
+      line_items:
+        cleanItems.length > 0
+          ? cleanItems
+          : [{ id: `li_${Date.now()}_draft`, description: "Work in progress", quantity: 1, unit_price: 0 }],
+      turnaround_days: 0,
+      idempotency_key: idem,
+      billing_email: billingEmail.trim() || client?.email || "—",
+      billing_phone: billingPhone.trim() || client?.phone || "—",
+      billing_address: billingAddress.trim() || client?.address || "—",
+      style: normalizeInvoiceStyle(style),
+    };
+  };
+
+  const handleSaveAsDraft = () => {
+    if (!canSaveDraft) return;
+    const snapshot = buildInvoiceSnapshot("draft");
+    onSaveDraft(snapshot, Boolean(editingDraft));
+    onSelectDraft(snapshot);
+  };
 
   async function submit() {
     if (!client || !valid || phase === "sending" || phase === "sent") return;
@@ -166,24 +280,14 @@ export default function Builder({
       setTimeout(() => setPhase("idle"), 2600);
       return;
     }
-    const invoice = buildDraftInvoice();
+    const invoice = buildInvoiceSnapshot("sent");
+    const convertedFromDraftId = editingDraft?.id;
     setPhase("sent");
-    onResult({ ok: true, message: res.message, detail: res.detail, invoice });
+    onResult({ ok: true, message: res.message, detail: res.detail, invoice, convertedFromDraftId });
     setIdem(uuid());
     setTimeout(() => {
-      setPhase("idle");
-      setContext("");
-      setDiscount(0);
-      setItems([
-        {
-          id: `li_${Date.now()}_reset`,
-          description: presets[0]?.name ?? "",
-          quantity: 1,
-          unit_price: presets[0]?.unit_price ?? 0,
-          preset_id: presets[0]?.id,
-        },
-      ]);
-    }, 2200);
+      resetToBlank();
+    }, 1800);
   }
 
   return (
@@ -201,15 +305,24 @@ export default function Builder({
       >
         <header className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <Micro>Invoice builder</Micro>
+            <Micro>{editingDraft ? "Editing saved draft" : "Invoice builder"}</Micro>
             <h2 className="mt-1.5 text-[clamp(1.5rem,3vw,2.1rem)] font-extrabold leading-none tracking-[-0.035em]">
-              New Invoice
+              {editingDraft ? "Edit Draft Invoice" : "New Invoice"}
             </h2>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-md border border-hair bg-white px-2.5 py-1.5 font-mono text-[11.5px] font-bold">
-              {nextId}
+              {displayId}
             </span>
+            {editingDraft && (
+              <button
+                type="button"
+                onClick={resetToBlank}
+                className="rounded-md border border-hair bg-white px-3 py-1.5 text-[12px] font-bold text-ink transition hover:border-ink"
+              >
+                + Blank
+              </button>
+            )}
             <button
               type="button"
               onClick={onCancel}
@@ -219,6 +332,56 @@ export default function Builder({
             </button>
           </div>
         </header>
+
+        {/* Saved drafts quick switcher */}
+        {savedDrafts.length > 0 && (
+          <section className="rounded-xl border border-hair bg-white p-3.5 sm:p-4 shadow-sheet">
+            <div className="flex items-center justify-between gap-2">
+              <Micro>Saved Drafts ({savedDrafts.length})</Micro>
+              <span className="font-mono text-[10px] text-mute">click to load &amp; update</span>
+            </div>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              {savedDrafts.map((d) => {
+                const dc = clients.find((c) => c.id === d.client_id);
+                const active = editingDraft?.id === d.id;
+                return (
+                  <div
+                    key={d.id}
+                    className={`inline-flex items-center gap-1 rounded-lg border text-[12px] transition ${
+                      active ? "border-ink bg-ink text-white" : "border-hair bg-paper text-ink hover:border-ink"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectDraft(d)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 font-bold"
+                    >
+                      <FilePenLine size={12} />
+                      <span className="font-mono text-[11px]">{d.id}</span>
+                      <span className={`max-w-[120px] truncate text-[11.5px] font-normal ${active ? "text-white/80" : "text-mute"}`}>
+                        · {dc?.name ?? "Client"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete draft ${d.id}`}
+                      title={`Delete draft ${d.id}`}
+                      onClick={() => {
+                        onDeleteDraft(d.id);
+                        if (active) resetToBlank();
+                      }}
+                      className={`mr-1 rounded p-1 transition ${
+                        active ? "text-white/75 hover:bg-white/15 hover:text-white" : "text-mute hover:bg-white hover:text-overdue"
+                      }`}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* client & contact details */}
         <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
@@ -565,10 +728,58 @@ export default function Builder({
           </label>
         </section>
 
-        {/* send */}
+        {/* 04 · customize invoice */}
         <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <div className="relative flex-1">
+          <button
+            type="button"
+            onClick={() => setCustomizerOpen((v) => !v)}
+            aria-expanded={customizerOpen}
+            className="flex w-full items-center justify-between gap-3 text-left"
+          >
+            <span className="flex items-center gap-2">
+              <Micro>04 · Customize Invoice</Micro>
+              <span
+                className="inline-block h-3.5 w-3.5 rounded-full border border-black/15"
+                style={{ backgroundColor: style.accentColor }}
+                aria-hidden
+              />
+              {style.logoDataUrl && (
+                <span className="rounded bg-paper px-1.5 py-0.5 font-mono text-[10px] font-bold text-ink">
+                  logo
+                </span>
+              )}
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-mute">
+              <Palette size={13} />
+              {customizerOpen ? "hide" : "color & logo"}
+              <ChevronDown size={14} className={`transition ${customizerOpen ? "rotate-180" : ""}`} />
+            </span>
+          </button>
+
+          <AnimatePresence initial={false}>
+            {customizerOpen && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                className="overflow-hidden"
+              >
+                <div className="mt-4 border-t border-hair pt-4">
+                  <InvoiceCustomizer
+                    style={style}
+                    onChange={setStyle}
+                    onSaveDefault={onSaveDefaultStyle}
+                  />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </section>
+
+        {/* actions: generate/convert + save draft + webhook */}
+        <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
+          <div className="flex flex-col gap-2.5">
+            <div className="relative w-full">
               <button
                 type="submit"
                 disabled={phase === "sending" || phase === "sent" || !valid}
@@ -608,10 +819,14 @@ export default function Builder({
                       transition={{ duration: 0.5 }}
                       className="flex items-center gap-2"
                     >
-                      <Check size={18} /> Sent!
+                      <Check size={18} /> {editingDraft ? "Converted & Sent!" : "Sent!"}
                     </motion.span>
                   ) : phase === "error" ? (
                     <>Failed — retry</>
+                  ) : editingDraft ? (
+                    <>
+                      <Send size={17} /> Convert to Final Invoice ({nextFinalId})
+                    </>
                   ) : (
                     <>
                       <Send size={17} /> Generate &amp; Send Invoice
@@ -622,13 +837,38 @@ export default function Builder({
               {phase === "sent" && <Confetti />}
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="flex h-12 sm:h-14 items-center justify-center gap-2 rounded-lg border border-hair bg-white px-4 text-[13px] font-bold text-mute transition hover:text-ink"
-            >
-              <Settings2 size={16} /> Webhook
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!canSaveDraft || phase === "sending"}
+                onClick={handleSaveAsDraft}
+                className="flex h-11 flex-1 items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 text-[13px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
+              >
+                <Save size={15} />
+                {editingDraft ? "Update Draft" : "Save as Draft"}
+              </button>
+
+              {editingDraft && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteDraft(editingDraft.id);
+                    resetToBlank();
+                  }}
+                  className="flex h-11 items-center justify-center gap-1.5 rounded-lg border border-hair bg-white px-3.5 text-[13px] font-bold text-mute transition hover:border-overdue hover:text-overdue"
+                >
+                  <Trash2 size={15} /> Delete
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="flex h-11 items-center justify-center gap-2 rounded-lg border border-hair bg-white px-4 text-[13px] font-bold text-mute transition hover:border-ink hover:text-ink"
+              >
+                <Settings2 size={15} /> Webhook
+              </button>
+            </div>
           </div>
 
           {phase === "error" && (
@@ -652,109 +892,137 @@ export default function Builder({
         </div>
 
         <div className="relative">
-          <TornEdge />
-          <div className="rounded-b-xl border border-t-0 border-hair bg-white px-4 pb-5 pt-4 sm:px-6 sm:pb-6 sm:pt-5 shadow-lift">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="font-mono text-[11px] font-bold tracking-[0.18em]">CUT/ROOM</p>
-                <p className="mt-0.5 text-[11px] text-mute">Post-production · editing &amp; grade</p>
-              </div>
-              <div className="text-right">
-                <p className="micro text-mute">Invoice</p>
-                <p className="font-mono text-[15px] font-bold tracking-tight">{nextId}</p>
-              </div>
-            </div>
+          <TornEdge fill={style.paperColor} />
+          <div
+            data-testid="live-invoice-preview"
+            className={`relative overflow-hidden rounded-b-xl border border-t-0 border-hair px-4 pb-5 pt-4 sm:px-6 sm:pb-6 sm:pt-5 shadow-lift ${fontClassForStyle(style.fontStyle)}`}
+            style={{ backgroundColor: style.paperColor }}
+          >
+            {/* Top custom accent bar */}
+            <div className="absolute inset-x-0 top-0 h-1.5" style={{ backgroundColor: style.accentColor }} aria-hidden />
 
-            <div className="mt-5 grid grid-cols-1 gap-3 border-y border-hair py-3.5 sm:grid-cols-[1.35fr_1fr]">
-              <div className="min-w-0 space-y-1">
-                <p className="micro text-mute">Billed to</p>
-                <p className="mt-1 text-[13px] font-bold">{client?.name ?? "— select a client —"}</p>
-                <p className="text-[12px] text-mute">{client?.company}</p>
-                <p className="flex items-center gap-1.5 truncate font-mono text-[11px] text-mute">
-                  <Mail size={11} className="shrink-0" />
-                  <span className="truncate">{billingEmail || client?.email || "—"}</span>
-                </p>
-                <p className="flex items-center gap-1.5 font-mono text-[11px] text-mute">
-                  <Phone size={11} className="shrink-0" />
-                  <span>{billingPhone || client?.phone || "—"}</span>
-                </p>
-                <p className="flex items-start gap-1.5 text-[11px] leading-snug text-mute">
-                  <MapPin size={11} className="mt-0.5 shrink-0" />
-                  <span>{billingAddress || client?.address || "—"}</span>
-                </p>
-              </div>
-              <div className="flex justify-between border-t border-hair pt-2.5 sm:block sm:border-t-0 sm:pt-0 sm:text-right">
+            {/* Background logo watermark */}
+            <InvoiceWatermarkLayer style={style} />
+
+            <div className="relative z-10">
+              <div className="flex items-start justify-between gap-4 pt-1">
                 <div>
-                  <p className="micro text-mute">Issued</p>
-                  <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(new Date().toISOString())}</p>
+                  <p className="font-mono text-[11.5px] font-bold tracking-[0.18em]" style={{ color: style.accentColor }}>
+                    {style.brandName || "CUT/ROOM"}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-mute">
+                    {style.brandTagline || "Post-production · editing & grade"}
+                  </p>
                 </div>
                 <div className="text-right">
-                  <p className="micro sm:mt-2 text-mute">Due</p>
-                  <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(dueDate.toISOString())}</p>
+                  <p className="micro text-mute">{editingDraft ? "Draft" : "Invoice"}</p>
+                  <p className="font-mono text-[15px] font-bold tracking-tight" style={{ color: style.accentColor }}>
+                    {displayId}
+                  </p>
                 </div>
               </div>
-            </div>
 
-            <ul className="mt-4 space-y-2.5">
-              <AnimatePresence initial={false}>
-                {items
-                  .filter((i) => i.description.trim())
-                  .map((i) => (
-                    <motion.li
-                      key={i.id}
-                      layout
-                      initial={{ opacity: 0, y: -6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -6 }}
-                      className="flex items-baseline justify-between gap-3 text-[12.5px]"
-                    >
-                      <span className="min-w-0 truncate">
-                        <span className="font-mono text-[11px] text-mute">{i.quantity}×</span> {i.description}
-                      </span>
-                      <span className="h-px flex-1 translate-y-[-3px] border-b border-dotted border-hair" />
-                      <span className="shrink-0 font-mono font-bold tabular">{money(i.quantity * i.unit_price, currency)}</span>
-                    </motion.li>
-                  ))}
-              </AnimatePresence>
-              {items.filter((i) => i.description.trim()).length === 0 && (
-                <li className="py-6 text-center text-[12.5px] text-mute">Add a line item to see it here.</li>
-              )}
-            </ul>
+              <div className="mt-5 grid grid-cols-1 gap-3 border-y border-hair py-3.5 sm:grid-cols-[1.35fr_1fr]">
+                <div className="min-w-0 space-y-1">
+                  <p className="micro text-mute">Billed to</p>
+                  <p className="mt-1 text-[13px] font-bold">{client?.name ?? "— select a client —"}</p>
+                  <p className="text-[12px] text-mute">{client?.company}</p>
+                  <p className="flex items-center gap-1.5 truncate font-mono text-[11px] text-mute">
+                    <Mail size={11} className="shrink-0" />
+                    <span className="truncate">{billingEmail || client?.email || "—"}</span>
+                  </p>
+                  <p className="flex items-center gap-1.5 font-mono text-[11px] text-mute">
+                    <Phone size={11} className="shrink-0" />
+                    <span>{billingPhone || client?.phone || "—"}</span>
+                  </p>
+                  <p className="flex items-start gap-1.5 text-[11px] leading-snug text-mute">
+                    <MapPin size={11} className="mt-0.5 shrink-0" />
+                    <span>{billingAddress || client?.address || "—"}</span>
+                  </p>
+                </div>
+                <div className="flex justify-between border-t border-hair pt-2.5 sm:block sm:border-t-0 sm:pt-0 sm:text-right">
+                  <div>
+                    <p className="micro text-mute">Issued</p>
+                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(new Date().toISOString())}</p>
+                  </div>
+                  <div className="text-right">
+                    <p className="micro sm:mt-2 text-mute">Due</p>
+                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(dueDate.toISOString())}</p>
+                  </div>
+                </div>
+              </div>
 
-            <div className="mt-5 space-y-1.5 border-t border-hair pt-3 text-[12.5px]">
-              <Row label="Subtotal" value={money(totals.subtotal, currency)} />
-              {totals.discount > 0 && <Row label="Discount" value={`− ${money(totals.discount, currency)}`} />}
-              {taxRate > 0 && <Row label={`Tax ${taxRate}%`} value={money(totals.tax, currency)} />}
-            </div>
+              <ul className="mt-4 space-y-2.5">
+                <AnimatePresence initial={false}>
+                  {items
+                    .filter((i) => i.description.trim())
+                    .map((i) => (
+                      <motion.li
+                        key={i.id}
+                        layout
+                        initial={{ opacity: 0, y: -6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -6 }}
+                        className="flex items-baseline justify-between gap-3 text-[12.5px]"
+                      >
+                        <span className="min-w-0 truncate">
+                          <span className="font-mono text-[11px] text-mute">{i.quantity}×</span> {i.description}
+                        </span>
+                        <span className="h-px flex-1 translate-y-[-3px] border-b border-dotted border-hair" />
+                        <span className="shrink-0 font-mono font-bold tabular">{money(i.quantity * i.unit_price, currency)}</span>
+                      </motion.li>
+                    ))}
+                </AnimatePresence>
+                {items.filter((i) => i.description.trim()).length === 0 && (
+                  <li className="py-6 text-center text-[12.5px] text-mute">Add a line item to see it here.</li>
+                )}
+              </ul>
 
-            <div className="mt-3 flex items-end justify-between gap-3 border-t-2 border-ink pt-3">
-              <div>
-                <p className="micro text-mute">Total due</p>
-                <p className="mt-1 font-mono text-[11px] text-mute">
-                  {dueDays === 0 ? "Due on receipt" : `Net ${dueDays}`} · {currency}
+              <div className="mt-5 space-y-1.5 border-t border-hair pt-3 text-[12.5px]">
+                <Row label="Subtotal" value={money(totals.subtotal, currency)} />
+                {totals.discount > 0 && <Row label="Discount" value={`− ${money(totals.discount, currency)}`} />}
+                {taxRate > 0 && <Row label={`Tax ${taxRate}%`} value={money(totals.tax, currency)} />}
+              </div>
+
+              <div
+                className="mt-3 flex items-end justify-between gap-3 border-t-2 pt-3"
+                style={{ borderColor: style.accentColor }}
+              >
+                <div>
+                  <p className="micro text-mute">Total due</p>
+                  <p className="mt-1 font-mono text-[11px] text-mute">
+                    {dueDays === 0 ? "Due on receipt" : `Net ${dueDays}`} · {currency}
+                  </p>
+                </div>
+                <p
+                  className="font-mono text-[clamp(1.4rem,3vw,1.9rem)] font-bold tracking-[-0.03em] tabular"
+                  style={{ color: style.accentColor }}
+                >
+                  <Counter value={totals.total} format={(n) => money(n, currency)} />
                 </p>
               </div>
-              <p className="font-mono text-[clamp(1.4rem,3vw,1.9rem)] font-bold tracking-[-0.03em] tabular">
-                <Counter value={totals.total} format={(n) => money(n, currency)} />
-              </p>
-            </div>
 
-            {context && (
-              <div className="mt-4 rounded-md bg-noteA/70 px-3 py-2">
-                <p className="micro text-ink/55">Project</p>
-                <p className="mt-1 text-[12.5px] leading-snug text-ink/85">{context}</p>
+              {context && (
+                <div className="mt-4 rounded-md bg-noteA/70 px-3 py-2">
+                  <p className="micro text-ink/55">Project</p>
+                  <p className="mt-1 text-[12.5px] leading-snug text-ink/85">{context}</p>
+                </div>
+              )}
+
+              {style.footerNote && (
+                <p className="mt-4 text-center font-mono text-[10.5px] text-mute">{style.footerNote}</p>
+              )}
+
+              <div className="mt-4 border-t border-hair pt-4">
+                <button
+                  type="button"
+                  disabled={!valid}
+                  onClick={() => onDownloadDraftPdf(buildInvoiceSnapshot(editingDraft ? "draft" : "sent"))}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 py-2.5 text-[12.5px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
+                >
+                  <FileDown size={15} /> Download Invoice PDF
+                </button>
               </div>
-            )}
-
-            <div className="mt-5 border-t border-hair pt-4">
-              <button
-                type="button"
-                disabled={!valid}
-                onClick={() => onDownloadDraftPdf(buildDraftInvoice())}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 py-2.5 text-[12.5px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
-              >
-                <FileDown size={15} /> Download Invoice PDF
-              </button>
             </div>
           </div>
         </div>
@@ -772,11 +1040,11 @@ function Row({ label, value }: { label: string; value: string }) {
   );
 }
 
-function TornEdge() {
+function TornEdge({ fill = "#ffffff" }: { fill?: string }) {
   const teeth = Array.from({ length: 44 }, (_, i) => `L${i * 9.1 + 4.5} ${i % 2 === 0 ? 3 : 9}`).join(" ");
   return (
     <svg className="block h-[11px] w-full drop-shadow-[0_-1px_1px_rgba(17,17,17,0.05)]" viewBox="0 0 400 11" preserveAspectRatio="none" aria-hidden>
-      <path d={`M0 11 L0 6 ${teeth} L400 6 L400 11 Z`} fill="#ffffff" />
+      <path d={`M0 11 L0 6 ${teeth} L400 6 L400 11 Z`} fill={fill} />
     </svg>
   );
 }
