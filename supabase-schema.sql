@@ -43,6 +43,12 @@ alter table public.invoices add column if not exists style jsonb;
 alter table public.invoices add column if not exists created_at timestamptz not null default now();
 alter table public.invoices add column if not exists updated_at timestamptz not null default now();
 
+-- Allow both web-dashboard Drafts and all n8n workflow statuses (case-insensitive)
+alter table public.invoices drop constraint if exists invoices_status_check;
+alter table public.invoices
+  add constraint invoices_status_check
+  check (lower(status) in ('draft', 'pending approval', 'pending', 'sent', 'paid', 'overdue', 'rejected'));
+
 -- 2. Saved clients (used by web dashboard & autofilled into invoices / n8n payloads)
 create table if not exists public.clients (
   id text primary key,

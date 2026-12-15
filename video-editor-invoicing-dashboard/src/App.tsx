@@ -39,6 +39,7 @@ import {
 } from "./lib/exporters";
 import { signOutUser, supabase } from "./lib/supabase";
 import {
+  STATUS_CONSTRAINT_FIX_SQL,
   checkSupabaseSchema,
   convertDraftToFinalRow,
   createClientRow,
@@ -61,6 +62,7 @@ import {
   DEFAULT_WEBHOOK,
   buildPayload,
   dispatchInvoice,
+  sendWebhookTestPing,
   useWebhookConfig,
   uuid,
   validateWebhookUrl,
@@ -104,7 +106,15 @@ export default function App() {
   const [breakdown, setBreakdown] = useState<Invoice | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [urlError, setUrlError] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ id: number; tone: "ok" | "err"; title: string; body?: string } | null>(null);
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [webhookTestResult, setWebhookTestResult] = useState<{ ok: boolean; title: string; detail?: string } | null>(null);
+  const [toast, setToast] = useState<{
+    id: number;
+    tone: "ok" | "err";
+    title: string;
+    body?: string;
+    copySql?: string;
+  } | null>(null);
 
   const pendingClientWrites = useRef<Map<string, Promise<void>>>(new Map());
   const userRef = useRef<User | null>(null);
@@ -238,10 +248,27 @@ export default function App() {
     );
   }
 
-  const notify = (tone: "ok" | "err", title: string, body?: string) =>
-    setToast({ id: Date.now(), tone, title, body });
+  const notify = (tone: "ok" | "err", title: string, body?: string, copySql?: string) =>
+    setToast({ id: Date.now(), tone, title, body, copySql });
 
   const formatErr = (err: unknown) => (err instanceof Error ? err.message : "Request failed.");
+
+  const notifyDbError = (title: string, err: unknown) => {
+    const msg = formatErr(err);
+    const needsStatusSql = msg.includes("invoices_status_check") || msg.includes("23514");
+    notify("err", title, msg, needsStatusSql ? STATUS_CONSTRAINT_FIX_SQL : undefined);
+  };
+
+  const scheduleWebhookSync = () => {
+    const safeRefresh = () => {
+      void refreshFromSupabase().catch(() => {
+        /* transient post-webhook refresh error */
+      });
+    };
+    window.setTimeout(safeRefresh, 3000);
+    window.setTimeout(safeRefresh, 8000);
+    window.setTimeout(safeRefresh, 15000);
+  };
 
   /* ------------------------------------------------------------ mutations */
 
@@ -328,7 +355,7 @@ export default function App() {
         );
         window.setTimeout(() => setHighlight(null), 5000);
       })
-      .catch((err) => notify("err", "Could not save draft", formatErr(err)));
+      .catch((err) => notifyDbError("Could not save draft", err));
   };
 
   const handleEditDraft = (draft: Invoice) => {
@@ -380,7 +407,7 @@ export default function App() {
         await convertDraftToFinalRow(uid, draft.id, finalized, client);
       } else {
         await deleteDraftRow(uid, draft.id);
-        window.setTimeout(() => void refreshFromSupabase(), 3500);
+        scheduleWebhookSync();
       }
       await refreshFromSupabase();
       if (editingDraftId === draft.id) setEditingDraftId(null);
@@ -395,7 +422,7 @@ export default function App() {
       );
       window.setTimeout(() => setHighlight(null), 7000);
     } catch (err) {
-      notify("err", "Could not convert draft", formatErr(err));
+      notifyDbError("Could not convert draft", err);
     }
   };
 
@@ -465,7 +492,7 @@ export default function App() {
         .then(() => {
           if (r.convertedFromDraftId) setEditingDraftId(null);
           if (!cfg.demo) {
-            window.setTimeout(() => void refreshFromSupabase(), 3500);
+            scheduleWebhookSync();
           }
           setHighlight(inv.id);
           notify(
@@ -480,7 +507,7 @@ export default function App() {
           window.setTimeout(() => setTab("ledger"), 1200);
           window.setTimeout(() => setHighlight(null), 7000);
         })
-        .catch((err) => notify("err", "Could not save invoice", formatErr(err)));
+        .catch((err) => notifyDbError("Could not save invoice", err));
     } else {
       notify("err", r.message, r.detail);
     }
@@ -806,29 +833,44 @@ export default function App() {
       </Modal>
 
       {/* --------------------------------------------------------- settings */}
-      <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} kicker="Outbound automation" title="Webhook Settings">
+      <Modal
+        open={settingsOpen}
+        onClose={() => {
+          setWebhookTestResult(null);
+          setSettingsOpen(false);
+        }}
+        kicker="Outbound automation"
+        title="Webhook Settings"
+      >
         <div className="space-y-4">
           <label className="block">
-            <Label hint="full HTTPS URL">Webhook URL</Label>
+            <Label hint="n8n Production or Test URL">Webhook URL</Label>
             <input
               className={`${inputCls} font-mono text-[13px]`}
-              placeholder="https://your-n8n-host/webhook/v1/invoice/create"
+              placeholder="http://localhost:5678/webhook/v1/invoice/create"
               value={cfg.url}
               onChange={(e) => {
+                const nextUrl = e.target.value;
                 setUrlError(null);
-                setCfg({ ...cfg, url: e.target.value });
+                setWebhookTestResult(null);
+                const autoLive = nextUrl.trim() !== "" && validateWebhookUrl(nextUrl).valid;
+                setCfg({
+                  ...cfg,
+                  url: nextUrl,
+                  demo: nextUrl.trim() === "" ? true : autoLive ? false : cfg.demo,
+                });
               }}
             />
             {urlError ? (
               <p className="mt-1.5 text-[12px] text-overdue">{urlError}</p>
             ) : (
               <p className="mt-1.5 text-[11.5px] text-mute">
-                Paste your full n8n Production Webhook URL (<span className="font-mono">https://…/webhook/v1/invoice/create</span>).
+                Supports n8n Cloud (<span className="font-mono">https://…/webhook/v1/invoice/create</span>) and local self-hosted n8n (<span className="font-mono">http://localhost:5678/webhook-test/v1/invoice/create</span>).
               </p>
             )}
           </label>
           <label className="block">
-            <Label hint="session only">Webhook token (optional)</Label>
+            <Label hint="x-api-key · session only">Webhook token (optional)</Label>
             <input
               type="password"
               autoComplete="off"
@@ -846,7 +888,7 @@ export default function App() {
               if (!nextDemo) {
                 const check = validateWebhookUrl(cfg.url);
                 if (!check.valid) {
-                  setUrlError(check.reason ?? "Enter a valid HTTPS webhook URL before turning off Demo mode.");
+                  setUrlError(check.reason ?? "Enter a valid webhook URL before turning off Demo mode.");
                   return;
                 }
               }
@@ -856,15 +898,60 @@ export default function App() {
             className="flex w-full items-center justify-between rounded-lg border border-hair bg-paper/70 px-4 py-3 text-left transition hover:border-ink"
           >
             <span>
-              <span className="block text-[13px] font-bold">Demo webhook mode</span>
-              <span className="block text-[12px] text-mute">Save invoices to your cloud database without firing an external webhook.</span>
+              <span className="block text-[13px] font-bold">
+                {cfg.demo ? "Demo webhook mode (ON)" : "Live n8n webhook (ACTIVE)"}
+              </span>
+              <span className="block text-[12px] text-mute">
+                {cfg.demo
+                  ? "Invoices save directly to Supabase without calling n8n."
+                  : "Invoices POST directly to your n8n webhook URL above."}
+              </span>
             </span>
-            <span className={`relative h-6 w-11 shrink-0 rounded-full transition ${cfg.demo ? "bg-ink" : "bg-hair"}`}>
+            <span className={`relative h-6 w-11 shrink-0 rounded-full transition ${cfg.demo ? "bg-ink" : "bg-paid"}`}>
               <motion.span layout transition={{ type: "spring", stiffness: 500, damping: 34 }} className={`absolute top-1 h-4 w-4 rounded-full bg-white ${cfg.demo ? "left-6" : "left-1"}`} />
             </span>
           </button>
 
-          <div className="flex gap-2">
+          {webhookTestResult && (
+            <div
+              role="status"
+              className={`rounded-lg border px-3.5 py-2.5 text-[12px] ${
+                webhookTestResult.ok
+                  ? "border-paid/30 bg-paidsoft text-paid"
+                  : "border-overdue/30 bg-overduesoft text-overdue"
+              }`}
+            >
+              <p className="font-bold">{webhookTestResult.title}</p>
+              {webhookTestResult.detail && (
+                <p className="mt-1 break-words font-mono text-[11px] opacity-90">{webhookTestResult.detail}</p>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={testingWebhook || !cfg.url.trim()}
+              onClick={async () => {
+                const check = validateWebhookUrl(cfg.url);
+                if (!check.valid) {
+                  setUrlError(check.reason ?? "Invalid webhook URL");
+                  return;
+                }
+                setUrlError(null);
+                setTestingWebhook(true);
+                setWebhookTestResult(null);
+                try {
+                  const res = await sendWebhookTestPing(cfg.url, cfg.api_key);
+                  setWebhookTestResult({ ok: res.ok, title: res.message, detail: res.detail });
+                } finally {
+                  setTestingWebhook(false);
+                }
+              }}
+              className="rounded-md border border-ink px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:bg-paper disabled:opacity-40"
+            >
+              {testingWebhook ? "Testing…" : "Test Webhook"}
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -875,6 +962,7 @@ export default function App() {
                     return;
                   }
                 }
+                setWebhookTestResult(null);
                 setSettingsOpen(false);
               }}
               className="flex-1 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white"
@@ -885,6 +973,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setUrlError(null);
+                setWebhookTestResult(null);
                 setCfg(DEFAULT_WEBHOOK);
               }}
               className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-mute"
@@ -904,7 +993,7 @@ export default function App() {
             animate={{ opacity: 1, x: 0, y: 0 }}
             exit={{ opacity: 0, x: 30 }}
             transition={{ type: "spring", stiffness: 380, damping: 30 }}
-            className="fixed right-4 top-11 z-[60] w-[min(340px,calc(100vw-2rem))] overflow-hidden rounded-lg border border-hair bg-white shadow-lift"
+            className="fixed right-4 top-11 z-[60] w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-lg border border-hair bg-white shadow-lift"
           >
             <div className={`h-1 w-full ${toast.tone === "ok" ? "bg-paid" : "bg-overdue"}`} />
             <div className="flex gap-3 p-4">
@@ -915,9 +1004,21 @@ export default function App() {
               >
                 {toast.tone === "ok" ? <Check size={13} /> : <X size={13} />}
               </span>
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <p className="text-[13px] font-bold leading-tight">{toast.title}</p>
                 {toast.body && <p className="mt-1 break-words font-mono text-[11px] leading-snug text-mute">{toast.body}</p>}
+                {toast.copySql && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(toast.copySql!);
+                      notify("ok", "SQL fix copied", "Paste and run in Supabase SQL Editor, then retry.");
+                    }}
+                    className="mt-2 rounded bg-ink px-2.5 py-1 font-mono text-[11px] font-bold text-white transition hover:bg-black"
+                  >
+                    Copy SQL Fix
+                  </button>
+                )}
               </div>
             </div>
           </motion.div>

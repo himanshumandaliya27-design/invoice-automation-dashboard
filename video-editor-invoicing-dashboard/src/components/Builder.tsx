@@ -259,35 +259,43 @@ export default function Builder({
     if (!client || !valid || phase === "sending" || phase === "sent") return;
     setPhase("sending");
     setError("");
-    const payload = buildPayload({
-      idempotency_key: idem,
-      client,
-      line_items: items.filter((i) => i.description.trim()),
-      currency,
-      tax_rate: taxRate,
-      discount,
-      due_days: dueDays,
-      project_context: context,
-      billing_email: billingEmail,
-      billing_phone: billingPhone,
-      billing_address: billingAddress,
-    });
-    const res = await dispatchInvoice(payload, cfg);
-    if (!res.ok) {
+    try {
+      const payload = buildPayload({
+        idempotency_key: idem,
+        client,
+        line_items: items.filter((i) => i.description.trim()),
+        currency,
+        tax_rate: taxRate,
+        discount,
+        due_days: dueDays,
+        project_context: context,
+        billing_email: billingEmail,
+        billing_phone: billingPhone,
+        billing_address: billingAddress,
+      });
+      const res = await dispatchInvoice(payload, cfg);
+      if (!res.ok) {
+        setPhase("error");
+        setError(res.detail || res.message);
+        onResult({ ok: false, message: res.message, detail: res.detail });
+        window.setTimeout(() => setPhase("idle"), 2600);
+        return;
+      }
+      const invoice = buildInvoiceSnapshot("sent");
+      const convertedFromDraftId = editingDraft?.id;
+      setPhase("sent");
+      onResult({ ok: true, message: res.message, detail: res.detail, invoice, convertedFromDraftId });
+      setIdem(uuid());
+      window.setTimeout(() => {
+        resetToBlank();
+      }, 1800);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not send invoice.";
       setPhase("error");
-      setError(res.detail || res.message);
-      onResult({ ok: false, message: res.message, detail: res.detail });
-      setTimeout(() => setPhase("idle"), 2600);
-      return;
+      setError(msg);
+      onResult({ ok: false, message: "Send failed", detail: msg });
+      window.setTimeout(() => setPhase("idle"), 2600);
     }
-    const invoice = buildInvoiceSnapshot("sent");
-    const convertedFromDraftId = editingDraft?.id;
-    setPhase("sent");
-    onResult({ ok: true, message: res.message, detail: res.detail, invoice, convertedFromDraftId });
-    setIdem(uuid());
-    setTimeout(() => {
-      resetToBlank();
-    }, 1800);
   }
 
   return (

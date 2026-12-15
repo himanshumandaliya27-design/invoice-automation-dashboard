@@ -255,15 +255,16 @@ test("createInvoicePdf generates a valid PDF document with custom style and back
   assert.ok(output.length > 600);
 });
 
-test("validateWebhookUrl blocks relative paths, unsafe schemes, and private/metadata hosts", () => {
+test("validateWebhookUrl allows public and local n8n hosts while blocking relative paths, unsafe schemes, and metadata hosts", () => {
   assert.equal(validateWebhookUrl("/v1/invoice/create").valid, false);
   assert.equal(validateWebhookUrl("").valid, false);
   assert.equal(validateWebhookUrl("https://hooks.example.com/webhook/v1/invoice/create").valid, true);
+  assert.equal(validateWebhookUrl("http://localhost:5678/webhook/v1/invoice/create").valid, true);
+  assert.equal(validateWebhookUrl("http://127.0.0.1:5678/webhook-test/v1/invoice/create").valid, true);
+  assert.equal(validateWebhookUrl("http://192.168.1.10:5678/webhook/v1/invoice/create").valid, true);
   assert.equal(validateWebhookUrl("javascript:alert(1)").valid, false);
-  assert.equal(validateWebhookUrl("http://127.0.0.1:8080/hook").valid, false);
-  assert.equal(validateWebhookUrl("http://localhost:5678/webhook").valid, false);
   assert.equal(validateWebhookUrl("http://169.254.169.254/latest/meta-data").valid, false);
-  assert.equal(validateWebhookUrl("http://192.168.1.10/webhook").valid, false);
+  assert.equal(validateWebhookUrl("http://metadata.google.internal/computeMetadata/v1").valid, false);
 });
 
 test("formatWebhookErrorDetail diagnoses Netlify HTML 404 and n8n JSON 404 responses cleanly", () => {

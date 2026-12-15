@@ -119,3 +119,18 @@ test("sanitizeStyleForDb rejects oversized or unsafe logo payloads and isSchemaS
   assert.equal(isSchemaSetupError({ code: "PGRST205", message: "Could not find the table 'public.clients'" }), true);
   assert.equal(isSchemaSetupError({ code: "23505", message: "duplicate key value violates unique constraint" }), false);
 });
+
+test("statusCandidatesForDb and isStatusCheckViolation support Title Case and lowercase DB constraints", async () => {
+  const { statusCandidatesForDb, isStatusCheckViolation } = await import("./supabaseMappers");
+  assert.deepEqual(statusCandidatesForDb("sent"), ["Sent", "sent"]);
+  assert.deepEqual(statusCandidatesForDb("draft"), ["Draft", "draft"]);
+  assert.deepEqual(statusCandidatesForDb("pending"), ["Pending Approval", "pending", "Pending"]);
+  assert.equal(
+    isStatusCheckViolation({
+      code: "23514",
+      message: 'new row for relation "invoices" violates check constraint "invoices_status_check"',
+    }),
+    true,
+  );
+  assert.equal(isStatusCheckViolation({ code: "23505", message: "duplicate key" }), false);
+});

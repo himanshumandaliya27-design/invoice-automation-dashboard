@@ -89,6 +89,31 @@ export function mapUiStatusToDb(status: Status): string {
   }
 }
 
+export function statusCandidatesForDb(status: Status): string[] {
+  switch (status) {
+    case "draft":
+      return ["Draft", "draft"];
+    case "pending":
+      return ["Pending Approval", "pending", "Pending"];
+    case "paid":
+      return ["Paid", "paid"];
+    case "overdue":
+      return ["Overdue", "overdue"];
+    case "sent":
+    default:
+      return ["Sent", "sent"];
+  }
+}
+
+export function isStatusCheckViolation(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: string; message?: string };
+  return (
+    String(e.code || "") === "23514" &&
+    String(e.message || "").toLowerCase().includes("invoices_status_check")
+  );
+}
+
 export function round2(n: number): number {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }

@@ -5,17 +5,20 @@ import {
   type Invoice,
   type InvoiceStyle,
   type Preset,
+  type Status,
 } from "./data";
 import { supabase } from "./supabase";
 import {
   buildInvoiceRowForDb,
   clampCurrency,
   isSchemaSetupError,
+  isStatusCheckViolation,
   mapClientRowToUi,
   mapInvoiceRowToUi,
   mapPresetRowToUi,
   sanitizeDocId,
   sanitizeStyleForDb,
+  statusCandidatesForDb,
   type DbInvoiceRow,
 } from "./supabaseMappers";
 
@@ -239,24 +242,54 @@ export async function deletePresetRow(uid: string, presetId: string): Promise<vo
 
 /* --------------------------------------------------------------- invoices */
 
+export const STATUS_CONSTRAINT_FIX_SQL = `alter table public.invoices drop constraint if exists invoices_status_check;
+alter table public.invoices
+  add constraint invoices_status_check
+  check (lower(status) in ('draft', 'pending approval', 'pending', 'sent', 'paid', 'overdue', 'rejected'));`;
+
+async function runWithStatusFallback(
+  status: Status,
+  context: string,
+  exec: (dbStatus: string) => Promise<{ error: unknown }>,
+): Promise<void> {
+  const candidates = statusCandidatesForDb(status);
+  let lastErr: unknown = null;
+  for (const candidate of candidates) {
+    const { error } = await exec(candidate);
+    if (!error) return;
+    lastErr = error;
+    if (!isStatusCheckViolation(error)) {
+      throw formatSupabaseError(error, context);
+    }
+  }
+  if (isStatusCheckViolation(lastErr)) {
+    throw new Error(
+      `${context}: Your Supabase table's invoices_status_check constraint blocks '${status}'. Run the updated SQL fix in Supabase SQL Editor to allow Drafts & all statuses.`,
+    );
+  }
+  throw formatSupabaseError(lastErr, context);
+}
+
 export async function createInvoiceRow(uid: string, invoice: Invoice, client?: Client): Promise<void> {
-  const row = buildInvoiceRowForDb(uid, invoice, client);
-  const { error } = await supabase.from("invoices").insert(row);
-  if (error) throw formatSupabaseError(error, "Creating invoice");
+  const baseRow = buildInvoiceRowForDb(uid, invoice, client);
+  await runWithStatusFallback(invoice.status, "Creating invoice", async (dbStatus) =>
+    supabase.from("invoices").insert({ ...baseRow, status: dbStatus }),
+  );
 }
 
 export async function updateDraftRow(uid: string, draft: Invoice, client?: Client): Promise<void> {
   const id = sanitizeDocId(draft.id, "DRF");
-  const row = buildInvoiceRowForDb(uid, { ...draft, status: "draft" }, client);
-  delete row.owner_id;
-  delete row.invoice_number;
-  delete row.idempotency_key;
-  const { error } = await supabase
-    .from("invoices")
-    .update(row)
-    .eq("invoice_number", id)
-    .eq("owner_id", uid);
-  if (error) throw formatSupabaseError(error, "Updating draft");
+  const baseRow = buildInvoiceRowForDb(uid, { ...draft, status: "draft" }, client);
+  delete baseRow.owner_id;
+  delete baseRow.invoice_number;
+  delete baseRow.idempotency_key;
+  await runWithStatusFallback("draft", "Updating draft", async (dbStatus) =>
+    supabase
+      .from("invoices")
+      .update({ ...baseRow, status: dbStatus })
+      .eq("invoice_number", id)
+      .eq("owner_id", uid),
+  );
 }
 
 export async function deleteDraftRow(uid: string, draftId: string): Promise<void> {
@@ -275,9 +308,7 @@ export async function convertDraftToFinalRow(
   finalInvoice: Invoice,
   client?: Client,
 ): Promise<void> {
-  const row = buildInvoiceRowForDb(uid, finalInvoice, client);
-  const { error: insertErr } = await supabase.from("invoices").insert(row);
-  if (insertErr) throw formatSupabaseError(insertErr, "Creating final invoice");
+  await createInvoiceRow(uid, finalInvoice, client);
 
   const cleanDraftId = sanitizeDocId(draftId, "DRF");
   const { error: delErr } = await supabase
@@ -294,16 +325,17 @@ export async function markInvoicePaidRow(
   turnaroundDays: number,
 ): Promise<void> {
   const id = sanitizeDocId(invoiceNumber, "INV");
-  const { error } = await supabase
-    .from("invoices")
-    .update({
-      status: "Paid",
-      paid_at: paidAt.slice(0, 40),
-      turnaround_days: Math.min(3650, Math.max(0, Math.round(turnaroundDays))),
-      updated_at: new Date().toISOString(),
-    })
-    .eq("invoice_number", id);
-  if (error) throw formatSupabaseError(error, "Marking invoice paid");
+  await runWithStatusFallback("paid", "Marking invoice paid", async (dbStatus) =>
+    supabase
+      .from("invoices")
+      .update({
+        status: dbStatus,
+        paid_at: paidAt.slice(0, 40),
+        turnaround_days: Math.min(3650, Math.max(0, Math.round(turnaroundDays))),
+        updated_at: new Date().toISOString(),
+      })
+      .eq("invoice_number", id),
+  );
 }
 
 export async function updateInvoiceStyleRow(invoiceNumber: string, style: InvoiceStyle): Promise<void> {

@@ -38,18 +38,17 @@ export interface WebhookConfig {
   demo: boolean;
 }
 
-const PRIVATE_HOST_RE =
-  /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|169\.254\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+|metadata\.google\.internal)$/i;
+const METADATA_HOST_RE = /^(169\.254\.\d+\.\d+|metadata\.google\.internal|metadata\.goog|0\.0\.0\.0)$/i;
 
 export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    return { valid: false, reason: "Enter your full n8n webhook URL (https://...) or keep Demo mode enabled." };
+    return { valid: false, reason: "Enter your full n8n webhook URL (https://... or http://localhost:5678/...) or keep Demo mode enabled." };
   }
   if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
     return {
       valid: false,
-      reason: "Relative paths like /v1/invoice/create return 404 on static hosts like Netlify. Enter your full https:// n8n webhook URL.",
+      reason: "Relative paths like /v1/invoice/create return 404 on static hosts like Netlify. Enter your full n8n webhook URL.",
     };
   }
   try {
@@ -57,18 +56,18 @@ export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: s
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return { valid: false, reason: "Only HTTPS or HTTP webhook URLs are permitted." };
     }
-    if (PRIVATE_HOST_RE.test(parsed.hostname)) {
-      return { valid: false, reason: "Private, loopback, and internal metadata hosts are blocked." };
+    if (METADATA_HOST_RE.test(parsed.hostname)) {
+      return { valid: false, reason: "Cloud metadata endpoints are blocked." };
     }
     if (typeof window !== "undefined" && window.location?.origin && parsed.origin === window.location.origin) {
       return {
         valid: false,
-        reason: "Webhook URL cannot point to this dashboard's own domain. Paste your external n8n webhook URL instead.",
+        reason: "Webhook URL cannot point to this dashboard's own domain. Paste your external or local n8n webhook URL instead.",
       };
     }
     return { valid: true };
   } catch {
-    return { valid: false, reason: "Enter a full webhook URL starting with https:// (e.g., https://your-n8n-host/webhook/v1/invoice/create)." };
+    return { valid: false, reason: "Enter a full webhook URL (e.g. http://localhost:5678/webhook/v1/invoice/create or https://your-n8n-host/webhook/v1/invoice/create)." };
   }
 }
 
@@ -232,21 +231,73 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function dispatchInvoice(payload: InvoicePayload, cfg: WebhookConfig): Promise<DispatchResult> {
   if (cfg.demo) {
-    await sleep(750);
-    return { ok: true, message: "Invoice recorded (demo mode)", detail: "Saved locally to ledger." };
+    await sleep(450);
+    return { ok: true, message: "Invoice recorded (demo mode)", detail: "Saved directly to Supabase." };
   }
-  const check = validateWebhookUrl(cfg.url);
+  return postToWebhookUrl(payload, cfg.url, cfg.api_key);
+}
+
+export async function sendWebhookTestPing(url: string, apiKey: string): Promise<DispatchResult> {
+  const samplePayload: InvoicePayload = {
+    idempotency_key: `test_${uuid()}`,
+    client: {
+      client_id: "cli_test_ping",
+      name: "Webhook Test Client",
+      email: "test@example.com",
+      phone: "+1 555 0100",
+      address: "Studio Test Address",
+      company: "CUT/ROOM Test",
+    },
+    invoice_meta: {
+      currency: "USD",
+      tax_rate: 0,
+      discount: 0,
+      due_days: 7,
+      project_context: "n8n webhook connectivity test from CUT/ROOM",
+    },
+    line_items: [
+      {
+        description: "Test Video Edit Deliverable",
+        quantity: 1,
+        unit_price: 100,
+      },
+    ],
+  };
+  return postToWebhookUrl(samplePayload, url, apiKey);
+}
+
+async function postToWebhookUrl(payload: InvoicePayload, rawUrl: string, apiKey: string): Promise<DispatchResult> {
+  const check = validateWebhookUrl(rawUrl);
   if (!check.valid) {
     return { ok: false, message: "Configure your n8n webhook URL", detail: check.reason };
   }
+  const targetUrl = rawUrl.trim();
+  const isHttpsPage = typeof window !== "undefined" && window.location?.protocol === "https:";
+  let isNonLocalHttp = false;
+  try {
+    const u = new URL(targetUrl);
+    isNonLocalHttp =
+      u.protocol === "http:" && u.hostname !== "localhost" && u.hostname !== "127.0.0.1" && u.hostname !== "[::1]";
+  } catch {
+    /* validated above */
+  }
+  if (isHttpsPage && isNonLocalHttp) {
+    return {
+      ok: false,
+      message: "Blocked by browser mixed-content security",
+      detail:
+        "This app is loaded over HTTPS, so browsers block plain HTTP requests to non-localhost IPs. Use http://localhost:5678/... or an HTTPS tunnel (ngrok / Cloudflare Tunnel / n8n Cloud).",
+    };
+  }
+
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 10_000);
+  const timeout = window.setTimeout(() => controller.abort(), 15_000);
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (cfg.api_key.trim()) {
-      headers["x-api-key"] = cfg.api_key.trim();
+    if (apiKey.trim()) {
+      headers["x-api-key"] = apiKey.trim();
     }
-    const res = await fetch(cfg.url.trim(), {
+    const res = await fetch(targetUrl, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
@@ -257,7 +308,7 @@ export async function dispatchInvoice(payload: InvoicePayload, cfg: WebhookConfi
       return {
         ok: false,
         message: `Webhook responded ${res.status}`,
-        detail: formatWebhookErrorDetail(res.status, text, cfg.url.trim()),
+        detail: formatWebhookErrorDetail(res.status, text, targetUrl),
       };
     }
     const text = await res.text().catch(() => "");
@@ -273,12 +324,10 @@ export async function dispatchInvoice(payload: InvoicePayload, cfg: WebhookConfi
     const isAbort = err instanceof Error && err.name === "AbortError";
     return {
       ok: false,
-      message: isAbort ? "Webhook timed out" : "Webhook unreachable",
+      message: isAbort ? "Webhook timed out" : "Webhook unreachable or blocked by CORS",
       detail: isAbort
-        ? "Request timed out after 10s. Verify your n8n instance is reachable and allows CORS."
-        : err instanceof Error
-          ? err.message
-          : String(err),
+        ? "Request timed out after 15s. Verify your n8n workflow is Active (or listening for test event) and set Webhook Response Mode to Immediately."
+        : "Browser could not reach that webhook URL. Check that n8n is running, CORS Allowed Origins is set to *, and if using n8n Test URL click 'Listen for test event' first.",
     };
   } finally {
     window.clearTimeout(timeout);
