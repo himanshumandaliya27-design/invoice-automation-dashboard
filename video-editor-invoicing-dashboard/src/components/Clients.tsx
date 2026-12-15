@@ -32,6 +32,7 @@ export default function Clients({
   onExportExcel,
 }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<Client | null>(null);
   const [addingClient, setAddingClient] = useState(false);
   const [draft, setDraft] = useState({
     name: "",
@@ -44,6 +45,19 @@ export default function Clients({
   });
   const [newPreset, setNewPreset] = useState({ name: "", unit_price: 50 });
   const [addingPreset, setAddingPreset] = useState(false);
+
+  const startEdit = (c: Client) => {
+    setEditing(c.id);
+    setEditDraft({ ...c });
+  };
+
+  const commitEdit = () => {
+    if (editDraft) {
+      onUpdateClient(editDraft);
+    }
+    setEditing(null);
+    setEditDraft(null);
+  };
 
   return (
     <div className="space-y-6">
@@ -102,23 +116,23 @@ export default function Clients({
                 <div className="grid gap-3 p-4 sm:grid-cols-2 sm:p-5">
                   <label className="block">
                     <Label>Contact name</Label>
-                    <input className={inputCls} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Alex Rivera" />
+                    <input className={inputCls} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Client full name" />
                   </label>
                   <label className="block">
                     <Label>Company</Label>
-                    <input className={inputCls} value={draft.company} onChange={(e) => setDraft({ ...draft, company: e.target.value })} placeholder="Rivera Media LLC" />
+                    <input className={inputCls} value={draft.company} onChange={(e) => setDraft({ ...draft, company: e.target.value })} placeholder="Company or studio name" />
                   </label>
                   <label className="block">
                     <Label>Email-ID</Label>
-                    <input className={inputCls} type="email" value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} placeholder="alex@creatorstudio.com" />
+                    <input className={inputCls} type="email" value={draft.email} onChange={(e) => setDraft({ ...draft, email: e.target.value })} placeholder="client@company.com" />
                   </label>
                   <label className="block">
                     <Label>Mobile Number</Label>
-                    <input className={inputCls} type="tel" value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} placeholder="+1 (310) 555-0148" />
+                    <input className={inputCls} type="tel" value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} placeholder="+1 (555) 000-0000" />
                   </label>
                   <label className="block sm:col-span-2">
                     <Label>Address</Label>
-                    <input className={inputCls} value={draft.address} onChange={(e) => setDraft({ ...draft, address: e.target.value })} placeholder="742 Evergreen Ave, Suite 200, Los Angeles, CA 90028" />
+                    <input className={inputCls} value={draft.address} onChange={(e) => setDraft({ ...draft, address: e.target.value })} placeholder="Street address, suite, city, postal code" />
                   </label>
                   <div className="grid grid-cols-2 gap-3 sm:col-span-2">
                     <label className="block">
@@ -169,32 +183,32 @@ export default function Clients({
                   transition={{ delay: Math.min(i * 0.04, 0.3) }}
                   className="group border-b border-hair px-4 py-4 transition-colors last:border-b-0 hover:bg-paper/60 sm:px-5"
                 >
-                  {isEditing ? (
+                  {isEditing && editDraft ? (
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="block">
                         <Label>Name</Label>
-                        <input className={inputCls} value={c.name} onChange={(e) => onUpdateClient({ ...c, name: e.target.value })} />
+                        <input className={inputCls} value={editDraft.name} onChange={(e) => setEditDraft({ ...editDraft, name: e.target.value })} />
                       </label>
                       <label className="block">
                         <Label>Company</Label>
-                        <input className={inputCls} value={c.company} onChange={(e) => onUpdateClient({ ...c, company: e.target.value })} />
+                        <input className={inputCls} value={editDraft.company} onChange={(e) => setEditDraft({ ...editDraft, company: e.target.value })} />
                       </label>
                       <label className="block">
                         <Label>Email-ID</Label>
-                        <input className={inputCls} value={c.email} onChange={(e) => onUpdateClient({ ...c, email: e.target.value })} />
+                        <input className={inputCls} value={editDraft.email} onChange={(e) => setEditDraft({ ...editDraft, email: e.target.value })} />
                       </label>
                       <label className="block">
                         <Label>Mobile Number</Label>
-                        <input className={inputCls} value={c.phone ?? ""} onChange={(e) => onUpdateClient({ ...c, phone: e.target.value })} />
+                        <input className={inputCls} value={editDraft.phone ?? ""} onChange={(e) => setEditDraft({ ...editDraft, phone: e.target.value })} />
                       </label>
                       <label className="block sm:col-span-2">
                         <Label>Address</Label>
-                        <input className={inputCls} value={c.address ?? ""} onChange={(e) => onUpdateClient({ ...c, address: e.target.value })} />
+                        <input className={inputCls} value={editDraft.address ?? ""} onChange={(e) => setEditDraft({ ...editDraft, address: e.target.value })} />
                       </label>
                       <div className="grid grid-cols-2 gap-3 sm:col-span-2">
                         <label className="block">
                           <Label>Currency</Label>
-                          <select className={inputCls} value={c.currency} onChange={(e) => onUpdateClient({ ...c, currency: e.target.value as Currency })}>
+                          <select className={inputCls} value={editDraft.currency} onChange={(e) => setEditDraft({ ...editDraft, currency: e.target.value as Currency })}>
                             {CURRENCIES.map((cur) => (
                               <option key={cur}>{cur}</option>
                             ))}
@@ -202,14 +216,30 @@ export default function Clients({
                         </label>
                         <label className="block">
                           <Label hint="%">Tax</Label>
-                          <input className={`${inputCls} font-mono`} type="number" min={0} max={100} value={c.tax_rate} onChange={(e) => onUpdateClient({ ...c, tax_rate: Number(e.target.value) })} />
+                          <input className={`${inputCls} font-mono`} type="number" min={0} max={100} value={editDraft.tax_rate} onChange={(e) => setEditDraft({ ...editDraft, tax_rate: Number(e.target.value) })} />
                         </label>
                       </div>
                       <div className="flex gap-2 sm:col-span-2">
-                        <button onClick={() => setEditing(null)} className="flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12.5px] font-bold text-white">
+                        <button onClick={commitEdit} className="flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12.5px] font-bold text-white">
                           <Check size={14} /> Done
                         </button>
-                        <button onClick={() => onDeleteClient(c.id)} className="flex items-center gap-1.5 rounded-md border border-hair px-3.5 py-2 text-[12.5px] font-bold text-overdue transition hover:border-overdue">
+                        <button
+                          onClick={() => {
+                            setEditing(null);
+                            setEditDraft(null);
+                          }}
+                          className="rounded-md border border-hair px-3.5 py-2 text-[12.5px] font-bold text-mute transition hover:text-ink"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          onClick={() => {
+                            onDeleteClient(c.id);
+                            setEditing(null);
+                            setEditDraft(null);
+                          }}
+                          className="ml-auto flex items-center gap-1.5 rounded-md border border-hair px-3.5 py-2 text-[12.5px] font-bold text-overdue transition hover:border-overdue"
+                        >
                           <Trash2 size={14} /> Delete
                         </button>
                       </div>
@@ -230,7 +260,7 @@ export default function Clients({
                               {c.currency} · tax {c.tax_rate}%
                             </span>
                             <button
-                              onClick={() => setEditing(c.id)}
+                              onClick={() => startEdit(c)}
                               aria-label={`Edit ${c.name}`}
                               className="rounded-md p-2 text-mute transition hover:bg-white hover:text-ink"
                             >
@@ -275,38 +305,21 @@ export default function Clients({
 
           <ul>
             {presets.map((p, i) => (
-              <motion.li
+              <PresetRow
                 key={p.id}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: Math.min(i * 0.04, 0.3) }}
-                className="group flex items-center gap-2 border-b border-hair px-4 py-3.5 last:border-b-0 hover:bg-paper/60 sm:gap-3 sm:px-5"
-              >
-                <span className="font-mono text-[10px] text-mute/70">{String(i + 1).padStart(2, "0")}</span>
-                <input
-                  value={p.name}
-                  onChange={(e) => onUpdatePreset({ ...p, name: e.target.value })}
-                  className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1.5 text-[13.5px] font-semibold transition hover:border-hair focus:border-ink focus:bg-white focus:outline-none"
-                />
-                <div className="flex shrink-0 items-center gap-1 rounded-md border border-hair bg-paper/70 px-2 py-1.5">
-                  <span className="font-mono text-[11px] text-mute">$</span>
-                  <input
-                    type="number"
-                    value={p.unit_price}
-                    onChange={(e) => onUpdatePreset({ ...p, unit_price: Number(e.target.value) })}
-                    className="w-14 sm:w-16 bg-transparent text-right font-mono text-[13px] font-bold tabular focus:outline-none"
-                  />
-                </div>
-                <button
-                  onClick={() => onDeletePreset(p.id)}
-                  aria-label={`Delete ${p.name}`}
-                  className="rounded-md p-2 text-mute transition hover:text-overdue sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
-                >
-                  <Trash2 size={14} />
-                </button>
-              </motion.li>
+                preset={p}
+                index={i}
+                onUpdate={onUpdatePreset}
+                onDelete={onDeletePreset}
+              />
             ))}
           </ul>
+
+          {presets.length === 0 && (
+            <p className="px-5 py-8 text-center text-[13px] text-mute">
+              No service presets yet — add your editing rates below.
+            </p>
+          )}
 
           <div className="border-t border-hair bg-paper/70 p-4">
             <AnimatePresence initial={false} mode="wait">
@@ -356,5 +369,62 @@ export default function Clients({
         </section>
       </div>
     </div>
+  );
+}
+
+function PresetRow({
+  preset,
+  index,
+  onUpdate,
+  onDelete,
+}: {
+  preset: Preset;
+  index: number;
+  onUpdate: (p: Preset) => void;
+  onDelete: (id: string) => void;
+}) {
+  const [name, setName] = useState(preset.name);
+  const [price, setPrice] = useState(preset.unit_price);
+
+  const commit = () => {
+    const cleanName = name.trim() || preset.name;
+    const cleanPrice = Math.max(0, Number(price) || 0);
+    if (cleanName !== preset.name || cleanPrice !== preset.unit_price) {
+      onUpdate({ ...preset, name: cleanName, unit_price: cleanPrice });
+    }
+  };
+
+  return (
+    <motion.li
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ delay: Math.min(index * 0.04, 0.3) }}
+      className="group flex items-center gap-2 border-b border-hair px-4 py-3.5 last:border-b-0 hover:bg-paper/60 sm:gap-3 sm:px-5"
+    >
+      <span className="font-mono text-[10px] text-mute/70">{String(index + 1).padStart(2, "0")}</span>
+      <input
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onBlur={commit}
+        className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1.5 text-[13.5px] font-semibold transition hover:border-hair focus:border-ink focus:bg-white focus:outline-none"
+      />
+      <div className="flex shrink-0 items-center gap-1 rounded-md border border-hair bg-paper/70 px-2 py-1.5">
+        <span className="font-mono text-[11px] text-mute">$</span>
+        <input
+          type="number"
+          value={price}
+          onChange={(e) => setPrice(Number(e.target.value))}
+          onBlur={commit}
+          className="w-14 sm:w-16 bg-transparent text-right font-mono text-[13px] font-bold tabular focus:outline-none"
+        />
+      </div>
+      <button
+        onClick={() => onDelete(preset.id)}
+        aria-label={`Delete ${preset.name}`}
+        className="rounded-md p-2 text-mute transition hover:text-overdue sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
+      >
+        <Trash2 size={14} />
+      </button>
+    </motion.li>
   );
 }

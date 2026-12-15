@@ -1,0 +1,321 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ----------------------------------------------------------------- Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasWorkspace(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == userId;
+    }
+
+    function isCurrency(val) {
+      return val is string && val in ['USD', 'INR', 'EUR', 'GBP'];
+    }
+
+    function isValidHex(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9A-Fa-f]{6}$');
+    }
+
+    function isValidStyle(s) {
+      return s is map &&
+        s.keys().hasAll([
+          'accentColor', 'paperColor', 'brandName', 'brandTagline',
+          'footerNote', 'fontStyle', 'logoDataUrl', 'logoOpacity',
+          'logoSize', 'logoPosition'
+        ]) &&
+        s.keys().hasOnly([
+          'accentColor', 'paperColor', 'brandName', 'brandTagline',
+          'footerNote', 'fontStyle', 'logoDataUrl', 'logoOpacity',
+          'logoSize', 'logoPosition'
+        ]) &&
+        isValidHex(s.accentColor) &&
+        isValidHex(s.paperColor) &&
+        s.brandName is string && s.brandName.size() >= 1 && s.brandName.size() <= 60 &&
+        s.brandTagline is string && s.brandTagline.size() <= 90 &&
+        s.footerNote is string && s.footerNote.size() <= 140 &&
+        s.fontStyle is string && s.fontStyle in ['sans', 'serif', 'mono'] &&
+        (s.logoDataUrl == null || (
+          s.logoDataUrl is string &&
+          s.logoDataUrl.size() <= 200000 &&
+          s.logoDataUrl.matches('^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$')
+        )) &&
+        s.logoOpacity is number && s.logoOpacity >= 0.04 && s.logoOpacity <= 0.45 &&
+        s.logoSize is number && s.logoSize >= 20 && s.logoSize <= 85 &&
+        s.logoPosition is string && s.logoPosition in ['center', 'top-right', 'top-left', 'bottom-right'];
+    }
+
+    function isValidLineItem(li) {
+      return li is map &&
+        li.keys().hasAll(['id', 'description', 'quantity', 'unit_price']) &&
+        li.keys().hasOnly(['id', 'description', 'quantity', 'unit_price', 'preset_id']) &&
+        isValidId(li.id) &&
+        li.description is string && li.description.size() >= 1 && li.description.size() <= 240 &&
+        li.quantity is number && li.quantity >= 0 && li.quantity <= 100000 &&
+        li.unit_price is number && li.unit_price >= 0 && li.unit_price <= 10000000 &&
+        (!('preset_id' in li) || li.preset_id == null || isValidId(li.preset_id));
+    }
+
+    function isValidWorkspace(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'email', 'note', 'invoiceStyle', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'displayName', 'email', 'note', 'invoiceStyle', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.note is string && data.note.size() <= 4000 &&
+        isValidStyle(data.invoiceStyle) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'email', 'phone', 'address', 'company',
+          'currency', 'tax_rate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'name', 'email', 'phone', 'address', 'company',
+          'currency', 'tax_rate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 1 && data.email.size() <= 160 &&
+        data.phone is string && data.phone.size() <= 60 &&
+        data.address is string && data.address.size() <= 240 &&
+        data.company is string && data.company.size() >= 1 && data.company.size() <= 120 &&
+        isCurrency(data.currency) &&
+        data.tax_rate is number && data.tax_rate >= 0 && data.tax_rate <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPreset(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'unit_price', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'unit_price', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.unit_price is number && data.unit_price >= 0 && data.unit_price <= 10000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'client_id', 'project_context', 'currency', 'tax_rate',
+          'discount', 'due_days', 'created_at', 'due_date', 'status',
+          'line_items', 'turnaround_days', 'idempotency_key',
+          'billing_email', 'billing_phone', 'billing_address',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'client_id', 'project_context', 'currency', 'tax_rate',
+          'discount', 'due_days', 'created_at', 'due_date', 'paid_at', 'status',
+          'line_items', 'turnaround_days', 'idempotency_key',
+          'billing_email', 'billing_phone', 'billing_address', 'style',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        isValidId(data.client_id) &&
+        data.project_context is string && data.project_context.size() <= 240 &&
+        isCurrency(data.currency) &&
+        data.tax_rate is number && data.tax_rate >= 0 && data.tax_rate <= 100 &&
+        data.discount is number && data.discount >= 0 && data.discount <= 10000000 &&
+        data.due_days is number && data.due_days >= 0 && data.due_days <= 365 &&
+        data.created_at is string && data.created_at.size() >= 10 && data.created_at.size() <= 40 &&
+        data.due_date is string && data.due_date.size() >= 10 && data.due_date.size() <= 40 &&
+        (!('paid_at' in data) || data.paid_at == null || (data.paid_at is string && data.paid_at.size() <= 40)) &&
+        data.status is string && data.status in ['draft', 'sent', 'pending', 'paid', 'overdue'] &&
+        data.line_items is list && data.line_items.size() >= 1 && data.line_items.size() <= 50 &&
+        isValidLineItem(data.line_items[0]) &&
+        data.turnaround_days is number && data.turnaround_days >= 0 && data.turnaround_days <= 3650 &&
+        isValidId(data.idempotency_key) &&
+        data.billing_email is string && data.billing_email.size() <= 160 &&
+        data.billing_phone is string && data.billing_phone.size() <= 60 &&
+        data.billing_address is string && data.billing_address.size() <= 240 &&
+        (!('style' in data) || data.style == null || isValidStyle(data.style)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ------------------------------------------------------------- Collections
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidWorkspace(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidWorkspace(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action: Update sticky note
+          incoming().diff(existing()).affectedKeys().hasOnly(['note', 'updatedAt']) ||
+          // Action: Update default invoice branding
+          incoming().diff(existing()).affectedKeys().hasOnly(['invoiceStyle', 'updatedAt']) ||
+          // Action: Sync profile display name or email
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // Saved clients (contains PII: email, mobile number, address)
+      match /clients/{clientId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(clientId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(clientId) &&
+          isValidClient(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspace(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(clientId) &&
+          isValidClient(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspace(userId) && (
+            // Action: Edit client contact & billing defaults
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'phone', 'address', 'company', 'currency', 'tax_rate', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(clientId) &&
+          existing().ownerId == request.auth.uid &&
+          hasWorkspace(userId);
+      }
+
+      // Reusable service rate-card presets
+      match /presets/{presetId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(presetId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(presetId) &&
+          isValidPreset(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspace(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(presetId) &&
+          isValidPreset(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          hasWorkspace(userId) && (
+            // Action: Update preset name or unit price
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'unit_price', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(presetId) &&
+          existing().ownerId == request.auth.uid &&
+          hasWorkspace(userId);
+      }
+
+      // Invoices & Draft Invoices
+      match /invoices/{invoiceId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(invoiceId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(invoiceId) &&
+          isValidInvoice(incoming(), userId) &&
+          incoming().status in ['draft', 'sent', 'pending'] &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasWorkspace(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)/clients/$(incoming().client_id));
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(invoiceId) &&
+          isValidInvoice(incoming(), userId) &&
+          existing().status != 'paid' &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().idempotency_key == existing().idempotency_key &&
+          incoming().updatedAt == request.time &&
+          hasWorkspace(userId) && (
+            // Action: Edit saved draft
+            (
+              existing().status == 'draft' &&
+              incoming().status == 'draft' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'client_id', 'project_context', 'currency', 'tax_rate', 'discount',
+                'due_days', 'due_date', 'line_items', 'billing_email', 'billing_phone',
+                'billing_address', 'style', 'updatedAt'
+              ]) &&
+              exists(/databases/$(database)/documents/users/$(userId)/clients/$(incoming().client_id))
+            ) ||
+            // Action: Mark open invoice as paid (terminal state)
+            (
+              existing().status in ['sent', 'pending', 'overdue'] &&
+              incoming().status == 'paid' &&
+              incoming().paid_at is string &&
+              incoming().paid_at.size() >= 10 &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'paid_at', 'turnaround_days', 'updatedAt'
+              ])
+            ) ||
+            // Action: Customize invoice appearance before settlement
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['style', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(invoiceId) &&
+          existing().ownerId == request.auth.uid &&
+          existing().status == 'draft' &&
+          hasWorkspace(userId);
+      }
+    }
+  }
+}

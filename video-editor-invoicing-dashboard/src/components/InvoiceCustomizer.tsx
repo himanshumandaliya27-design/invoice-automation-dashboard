@@ -47,7 +47,7 @@ function normalizeLogoFile(file: File): Promise<string> {
       const img = new Image();
       img.onerror = () => reject(new Error("Could not decode image file."));
       img.onload = () => {
-        const maxDim = 560;
+        const maxDim = 360;
         const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
         const w = Math.max(1, Math.round((img.naturalWidth || 240) * scale));
         const h = Math.max(1, Math.round((img.naturalHeight || 240) * scale));
@@ -62,7 +62,18 @@ function normalizeLogoFile(file: File): Promise<string> {
         ctx.clearRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
         try {
-          resolve(canvas.toDataURL("image/png"));
+          let encoded = canvas.toDataURL("image/png");
+          if (encoded.length > 180_000) {
+            encoded = canvas.toDataURL("image/webp", 0.82);
+          }
+          if (encoded.length > 180_000) {
+            encoded = canvas.toDataURL("image/jpeg", 0.78);
+          }
+          if (encoded.length > 195_000) {
+            reject(new Error("Logo image is too detailed. Try a simpler PNG or JPG."));
+            return;
+          }
+          resolve(encoded);
         } catch {
           reject(new Error("Could not encode logo image."));
         }

@@ -44,10 +44,13 @@ const PRIVATE_HOST_RE =
 export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    return { valid: false, reason: "Webhook URL is required." };
+    return { valid: false, reason: "Enter your full n8n webhook URL (https://...) or keep Demo mode enabled." };
   }
   if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    return { valid: true };
+    return {
+      valid: false,
+      reason: "Relative paths like /v1/invoice/create return 404 on static hosts like Netlify. Enter your full https:// n8n webhook URL.",
+    };
   }
   try {
     const parsed = new URL(trimmed);
@@ -57,17 +60,56 @@ export function validateWebhookUrl(rawUrl: string): { valid: boolean; reason?: s
     if (PRIVATE_HOST_RE.test(parsed.hostname)) {
       return { valid: false, reason: "Private, loopback, and internal metadata hosts are blocked." };
     }
+    if (typeof window !== "undefined" && window.location?.origin && parsed.origin === window.location.origin) {
+      return {
+        valid: false,
+        reason: "Webhook URL cannot point to this dashboard's own domain. Paste your external n8n webhook URL instead.",
+      };
+    }
     return { valid: true };
   } catch {
-    return { valid: false, reason: "Enter a valid HTTPS webhook URL or relative path." };
+    return { valid: false, reason: "Enter a full webhook URL starting with https:// (e.g., https://your-n8n-host/webhook/v1/invoice/create)." };
   }
+}
+
+export function formatWebhookErrorDetail(status: number, bodyText: string, rawUrl?: string): string {
+  const trimmed = bodyText.trim();
+  if (/<(!doctype|html)\b/i.test(trimmed)) {
+    if (/netlify/i.test(trimmed) || status === 404) {
+      return "Target URL returned a 404 HTML page instead of an n8n webhook. Open Webhook Settings, paste your full https:// n8n Production Webhook URL, and verify the workflow is Active — or enable Demo mode.";
+    }
+    let host = "the configured endpoint";
+    try {
+      if (rawUrl) host = new URL(rawUrl).host;
+    } catch {
+      /* ignore */
+    }
+    return `Server returned an HTML error page (HTTP ${status}) from ${host}. Check that your n8n webhook URL is correct and Active.`;
+  }
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { message?: unknown; hint?: unknown; error?: unknown };
+      if (parsed && typeof parsed === "object") {
+        const parts = [parsed.message, parsed.hint, parsed.error]
+          .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+          .map((v) => v.trim());
+        if (parts.length > 0) {
+          return parts.join(" ").slice(0, 220);
+        }
+      }
+    } catch {
+      /* non-JSON plain text */
+    }
+    return trimmed.replace(/\s+/g, " ").slice(0, 180);
+  }
+  return `Webhook endpoint returned HTTP ${status}. Verify your n8n workflow is Active and accepting POST requests.`;
 }
 
 const rawEnvUrl = ((import.meta.env?.VITE_N8N_WEBHOOK_URL as string | undefined) ?? "").trim();
 const envUrlIsValid = rawEnvUrl !== "" && validateWebhookUrl(rawEnvUrl).valid;
 
 export const DEFAULT_WEBHOOK: WebhookConfig = {
-  url: envUrlIsValid ? rawEnvUrl : "/v1/invoice/create",
+  url: envUrlIsValid ? rawEnvUrl : "",
   api_key: "",
   demo: !envUrlIsValid,
 };
@@ -88,19 +130,34 @@ export function useWebhookConfig() {
       const raw = window.localStorage.getItem("cutroom.webhook");
       if (raw) {
         const parsed = JSON.parse(raw) as Record<string, unknown>;
+        let changed = false;
         if ("api_key" in parsed) {
           delete parsed.api_key;
+          changed = true;
+        }
+        const savedUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+        if (savedUrl && !validateWebhookUrl(savedUrl).valid) {
+          parsed.url = DEFAULT_WEBHOOK.url;
+          parsed.demo = true;
+          changed = true;
+        }
+        if (changed) {
           window.localStorage.setItem("cutroom.webhook", JSON.stringify(parsed));
+          setStored({
+            url: typeof parsed.url === "string" ? parsed.url : DEFAULT_WEBHOOK.url,
+            demo: typeof parsed.demo === "boolean" ? parsed.demo : true,
+          });
         }
       }
     } catch {
       /* ignore */
     }
-  }, []);
+  }, [setStored]);
 
-  const validStoredUrl = validateWebhookUrl(stored.url || "").valid;
+  const trimmedStoredUrl = (stored.url || "").trim();
+  const validStoredUrl = trimmedStoredUrl !== "" && validateWebhookUrl(trimmedStoredUrl).valid;
   const cfg: WebhookConfig = {
-    url: validStoredUrl ? stored.url : DEFAULT_WEBHOOK.url,
+    url: stored.url,
     demo: validStoredUrl ? Boolean(stored.demo) : true,
     api_key: apiKey,
   };
@@ -174,13 +231,13 @@ export interface DispatchResult {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function dispatchInvoice(payload: InvoicePayload, cfg: WebhookConfig): Promise<DispatchResult> {
-  const check = validateWebhookUrl(cfg.url);
-  if (!check.valid) {
-    return { ok: false, message: "Invalid webhook URL", detail: check.reason };
-  }
   if (cfg.demo) {
     await sleep(750);
     return { ok: true, message: "Invoice recorded (demo mode)", detail: "Saved locally to ledger." };
+  }
+  const check = validateWebhookUrl(cfg.url);
+  if (!check.valid) {
+    return { ok: false, message: "Configure your n8n webhook URL", detail: check.reason };
   }
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 10_000);
@@ -197,7 +254,11 @@ export async function dispatchInvoice(payload: InvoicePayload, cfg: WebhookConfi
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      return { ok: false, message: `Webhook responded ${res.status}`, detail: text.slice(0, 180) };
+      return {
+        ok: false,
+        message: `Webhook responded ${res.status}`,
+        detail: formatWebhookErrorDetail(res.status, text, cfg.url.trim()),
+      };
     }
     const text = await res.text().catch(() => "");
     let detail = "Accepted by webhook workflow.";
@@ -205,11 +266,20 @@ export async function dispatchInvoice(payload: InvoicePayload, cfg: WebhookConfi
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed === "object") detail = JSON.stringify(parsed).slice(0, 180);
     } catch {
-      if (text) detail = text.slice(0, 180);
+      if (text && !/<(!doctype|html)\b/i.test(text)) detail = text.slice(0, 180);
     }
     return { ok: true, message: "Accepted by webhook", detail };
   } catch (err) {
-    return { ok: false, message: "Webhook unreachable", detail: err instanceof Error ? err.message : String(err) };
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    return {
+      ok: false,
+      message: isAbort ? "Webhook timed out" : "Webhook unreachable",
+      detail: isAbort
+        ? "Request timed out after 10s. Verify your n8n instance is reachable and allows CORS."
+        : err instanceof Error
+          ? err.message
+          : String(err),
+    };
   } finally {
     window.clearTimeout(timeout);
   }

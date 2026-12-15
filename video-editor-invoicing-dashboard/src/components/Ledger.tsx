@@ -1,8 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Download, Eye, FileDown, FilePenLine, Plus, RefreshCw, Search, Send, Trash2 } from "lucide-react";
 import {
-  DEFAULT_NOTE,
   buildActivity,
   dueLabel,
   fmtDate,
@@ -45,6 +44,8 @@ const FILTERS: { key: "all" | Status; label: string }[] = [
 interface Props {
   invoices: Invoice[];
   clients: Client[];
+  note: string;
+  onSaveNote: (next: string) => void;
   highlight?: string | null;
   onNew: () => void;
   onMarkPaid: (id: string) => void;
@@ -60,6 +61,8 @@ interface Props {
 export default function Ledger({
   invoices,
   clients,
+  note,
+  onSaveNote,
   highlight,
   onNew,
   onMarkPaid,
@@ -160,11 +163,18 @@ export default function Ledger({
               </span>
             </div>
             <h1 className="mt-2.5 text-[clamp(1.55rem,3.4vw,2.6rem)] font-extrabold leading-[1.05] tracking-[-0.035em] sm:mt-3">
-              {greeting}, Maya.
+              {greeting}, Ravi.
             </h1>
             <p className="mt-2 max-w-md text-sm text-mute">
-              {kpi.sentCount} invoices on the desk — {kpi.pendingCount + kpi.overdueCount} open, {kpi.overdueCount} past due
-              {kpi.draftCount > 0 ? `, ${kpi.draftCount} draft${kpi.draftCount === 1 ? "" : "s"}` : ""}.
+              {kpi.sentCount === 0 && kpi.draftCount === 0 ? (
+                <>No invoices on the desk yet — create your first invoice or save a draft.</>
+              ) : (
+                <>
+                  {kpi.sentCount} {kpi.sentCount === 1 ? "invoice" : "invoices"} on the desk —{" "}
+                  {kpi.pendingCount + kpi.overdueCount} open, {kpi.overdueCount} past due
+                  {kpi.draftCount > 0 ? `, ${kpi.draftCount} draft${kpi.draftCount === 1 ? "" : "s"}` : ""}.
+                </>
+              )}
             </p>
             <div className="mt-3.5 flex flex-wrap items-center gap-3 sm:mt-4">
               <RecPill />
@@ -173,7 +183,7 @@ export default function Ledger({
           </div>
 
           <div className="absolute right-4 top-4 hidden items-start gap-4 xl:flex">
-            <Polaroid src={frame01} caption="NORTHLINE_EP02.mov" rotate={-5} className="mt-8" />
+            <Polaroid src={frame01} caption="CUT_REEL_01.mov" rotate={-5} className="mt-8" />
             <div className="relative mt-2">
               <Polaroid src={frame02} caption="GRADE_REF_v3.png" rotate={4} />
               <ClapperSticker className="absolute -left-8 -top-7" />
@@ -539,10 +549,11 @@ export default function Ledger({
                 <WheelSticker />
                 <ScissorsSticker className="absolute -right-7 top-4" />
               </div>
-              <p className="text-sm font-bold">No matching invoices.</p>
+              <p className="text-sm font-bold">{invoices.length === 0 ? "No invoices yet." : "No matching invoices."}</p>
               <p className="max-w-xs text-[13px] text-mute">
-                Nothing matches “{query || FILTERS.find((f) => f.key === filter)?.label}”. Clear the filter or create a new
-                invoice.
+                {invoices.length === 0
+                  ? "Create your first invoice or save a draft to start tracking your studio ledger."
+                  : `Nothing matches “${query || FILTERS.find((f) => f.key === filter)?.label}”. Clear the filter or create a new invoice.`}
               </p>
               <button onClick={onNew} className="mt-1 rounded-full bg-ink px-4 py-2 text-[12px] font-bold text-white">
                 + New Invoice
@@ -553,67 +564,75 @@ export default function Ledger({
 
         {/* ------------------------------------------------------ desk strip */}
         <aside className="space-y-5 lg:sticky lg:top-14 lg:self-start">
-          <StickyNote />
+          <StickyNote note={note} onSaveNote={onSaveNote} />
 
           <div className="overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
             <div className="flex items-center justify-between border-b border-hair px-4 py-3">
               <Micro>Recent Activity</Micro>
               <span className="font-mono text-[10px] text-mute">TC</span>
             </div>
-            <ol className="relative px-4 py-3">
-              <span className="absolute bottom-4 left-[22px] top-4 w-px bg-hair" aria-hidden />
-              {activity.map((a) => (
-                <li key={a.key} className="relative flex gap-3 py-2">
-                  <span
-                    className={`relative z-10 mt-1.5 h-2 w-2 shrink-0 rounded-full ring-2 ring-white ${
-                      a.tone === "paid"
-                        ? "bg-paid"
-                        : a.tone === "sent"
-                          ? "bg-sent"
-                          : a.tone === "overdue"
-                            ? "bg-overdue"
-                            : a.tone === "draft"
-                              ? "bg-mute"
-                              : "bg-pending"
-                    }`}
-                  />
-                  <div className="min-w-0">
-                    <p className="truncate text-[12.5px] font-bold leading-tight">{a.label}</p>
-                    <p className="truncate text-[11.5px] text-mute">{a.meta}</p>
-                    <p className="mt-0.5 font-mono text-[10px] text-mute/80">
-                      {timecode(a.time)} · {fmtDate(a.time)}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ol>
+            {activity.length === 0 ? (
+              <p className="px-4 py-6 text-center text-[12.5px] text-mute">No recent activity yet.</p>
+            ) : (
+              <ol className="relative px-4 py-3">
+                <span className="absolute bottom-4 left-[22px] top-4 w-px bg-hair" aria-hidden />
+                {activity.map((a) => (
+                  <li key={a.key} className="relative flex gap-3 py-2">
+                    <span
+                      className={`relative z-10 mt-1.5 h-2 w-2 shrink-0 rounded-full ring-2 ring-white ${
+                        a.tone === "paid"
+                          ? "bg-paid"
+                          : a.tone === "sent"
+                            ? "bg-sent"
+                            : a.tone === "overdue"
+                              ? "bg-overdue"
+                              : a.tone === "draft"
+                                ? "bg-mute"
+                                : "bg-pending"
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate text-[12.5px] font-bold leading-tight">{a.label}</p>
+                      <p className="truncate text-[11.5px] text-mute">{a.meta}</p>
+                      <p className="mt-0.5 font-mono text-[10px] text-mute/80">
+                        {timecode(a.time)} · {fmtDate(a.time)}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
           </div>
 
           <div className="overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
             <div className="border-b border-hair px-4 py-3">
               <Micro>Top Clients · Lifetime</Micro>
             </div>
-            <ul className="space-y-3 px-4 py-4">
-              {topClients.map(([id, val]) => {
-                const c = clients.find((x) => x.id === id);
-                return (
-                  <li key={id}>
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="truncate text-[12.5px] font-bold">{c?.company ?? id}</span>
-                      <span className="font-mono text-[11.5px] font-bold tabular">${Math.round(val).toLocaleString()}</span>
-                    </div>
-                    <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-paper">
-                      <motion.div
-                        initial={{ width: 0 }}
-                        animate={{ width: `${Math.max(6, (val / topMax) * 100)}%` }}
-                        transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
-                        className="h-full rounded-full bg-ink"
-                      />
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+            {topClients.length === 0 ? (
+              <p className="px-4 py-6 text-center text-[12.5px] text-mute">No billed clients yet.</p>
+            ) : (
+              <ul className="space-y-3 px-4 py-4">
+                {topClients.map(([id, val]) => {
+                  const c = clients.find((x) => x.id === id);
+                  return (
+                    <li key={id}>
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="truncate text-[12.5px] font-bold">{c?.company ?? id}</span>
+                        <span className="font-mono text-[11.5px] font-bold tabular">${Math.round(val).toLocaleString()}</span>
+                      </div>
+                      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-paper">
+                        <motion.div
+                          initial={{ width: 0 }}
+                          animate={{ width: `${Math.max(6, (val / topMax) * 100)}%` }}
+                          transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
+                          className="h-full rounded-full bg-ink"
+                        />
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
         </aside>
       </div>
@@ -678,27 +697,40 @@ function IconBtn({
   );
 }
 
-function StickyNote() {
-  const [text, setText] = useState(() => {
-    try {
-      return localStorage.getItem("cutroom.note") ?? DEFAULT_NOTE;
-    } catch {
-      return DEFAULT_NOTE;
-    }
-  });
+function StickyNote({ note, onSaveNote }: { note: string; onSaveNote: (next: string) => void }) {
+  const [text, setText] = useState(note);
   const [saved, setSaved] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
+  const lastCommitted = useRef(note);
+  const debounceTimer = useRef<number | undefined>(undefined);
+  const badgeTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (note !== lastCommitted.current) {
+      lastCommitted.current = note;
+      setText(note);
+    }
+  }, [note]);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(debounceTimer.current);
+      window.clearTimeout(badgeTimer.current);
+    };
+  }, []);
+
+  const commit = (val: string) => {
+    if (val === lastCommitted.current) return;
+    lastCommitted.current = val;
+    onSaveNote(val);
+    setSaved(true);
+    window.clearTimeout(badgeTimer.current);
+    badgeTimer.current = window.setTimeout(() => setSaved(false), 1600);
+  };
 
   const update = (v: string) => {
     setText(v);
-    try {
-      localStorage.setItem("cutroom.note", v);
-    } catch {
-      /* ignore */
-    }
-    setSaved(true);
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setSaved(false), 1400);
+    window.clearTimeout(debounceTimer.current);
+    debounceTimer.current = window.setTimeout(() => commit(v), 1200);
   };
 
   return (
@@ -717,7 +749,12 @@ function StickyNote() {
       <textarea
         value={text}
         onChange={(e) => update(e.target.value)}
+        onBlur={() => {
+          window.clearTimeout(debounceTimer.current);
+          commit(text);
+        }}
         rows={5}
+        maxLength={4000}
         aria-label="Quick edit notes and follow-up reminders"
         placeholder="Follow-up reminders…"
         className="mt-2 w-full resize-none bg-transparent font-hand text-[19px] leading-[1.35] text-ink/90 placeholder:text-ink/35 focus:outline-none"

@@ -147,58 +147,37 @@ export interface Invoice {
 
 /* ------------------------------------------------------------------ clients */
 
-export const SEED_CLIENTS: Client[] = [
-  {
-    id: "cli_001",
-    name: "Alex Rivera",
-    email: "alex@creatorstudio.com",
-    phone: "+1 (310) 555-0148",
-    address: "742 Sunset Blvd, Suite 400, Los Angeles, CA 90028",
-    company: "Rivera Media LLC",
-    currency: "USD",
-    tax_rate: 0,
-  },
-  {
-    id: "cli_002",
-    name: "Priya Nandakumar",
-    email: "priya@kestrelmedia.co",
-    phone: "+91 98204 51290",
-    address: "14th Main Rd, Indiranagar, Bengaluru, KA 560038",
-    company: "Kestrel Media",
-    currency: "INR",
-    tax_rate: 18,
-  },
-  {
-    id: "cli_003",
-    name: "Tomás Beck",
-    email: "tomas@beckco.studio",
-    phone: "+34 911 23 45 89",
-    address: "Calle de Velázquez 42, 28001 Madrid, Spain",
-    company: "Beck & Co Studio",
-    currency: "EUR",
-    tax_rate: 21,
-  },
-  {
-    id: "cli_004",
-    name: "Hannah Whitfield",
-    email: "hannah@northlinedocs.com",
-    phone: "+44 20 7946 0921",
-    address: "28 Redchurch St, Shoreditch, London E2 7DP, UK",
-    company: "Northline Docs",
-    currency: "GBP",
-    tax_rate: 20,
-  },
-  {
-    id: "cli_005",
-    name: "Devon Osei",
-    email: "devon@loopwork.tv",
-    phone: "+1 (646) 555-0193",
-    address: "185 Wythe Ave, Studio 3B, Brooklyn, NY 11249",
-    company: "Loopwork Films",
-    currency: "USD",
-    tax_rate: 0,
-  },
-];
+export const SEED_CLIENTS: Client[] = [];
+
+export const LEGACY_SEED_CLIENT_IDS = new Set(["cli_001", "cli_002", "cli_003", "cli_004", "cli_005"]);
+export const LEGACY_SEED_INVOICE_IDS = new Set([
+  "INV-2026-0034",
+  "INV-2026-0035",
+  "INV-2026-0036",
+  "INV-2026-0037",
+  "INV-2026-0038",
+  "INV-2026-0039",
+  "INV-2026-0040",
+  "INV-2026-0041",
+  "INV-2026-0042",
+]);
+const LEGACY_SEED_IDEM_PREFIX = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d";
+const LEGACY_DEFAULT_NOTE_PREFIX = "Follow up with Priya";
+
+export function stripLegacySeedClients(clients: Client[]): Client[] {
+  return clients.filter((c) => !LEGACY_SEED_CLIENT_IDS.has(c.id));
+}
+
+export function stripLegacySeedInvoices(invoices: Invoice[]): Invoice[] {
+  return invoices.filter(
+    (inv) => !(LEGACY_SEED_INVOICE_IDS.has(inv.id) && inv.idempotency_key?.startsWith(LEGACY_SEED_IDEM_PREFIX)),
+  );
+}
+
+export function stripLegacySeedNote(note: string | null): string {
+  if (!note || note.trimStart().startsWith(LEGACY_DEFAULT_NOTE_PREFIX)) return "";
+  return note;
+}
 
 /* -------------------------------------------------------------- presets */
 
@@ -234,14 +213,6 @@ export function iso(d: Date) {
 }
 export function daysAgo(n: number) {
   return iso(new Date(Date.now() - n * DAY));
-}
-
-/** Date at a given day-of-month this month, clamped to "now" so it never sits in the future. */
-function thisMonth(day: number, hour = 11) {
-  const now = new Date();
-  const d = new Date(now.getFullYear(), now.getMonth(), Math.min(day, now.getDate()), hour, 24);
-  if (d.getTime() > now.getTime()) d.setTime(now.getTime() - (2 + (day % 4)) * 3_600_000);
-  return d;
 }
 
 export function fmtDate(value: string) {
@@ -322,112 +293,13 @@ export function convertDraftToFinalInvoice(draft: Invoice, allInvoices: Invoice[
   };
 }
 
-/* ------------------------------------------------------------- seed data */
-
-interface SeedRow {
-  id: string;
-  client_id: string;
-  ctx: string;
-  items: [string, number, number, string?][];
-  discount?: number;
-  due_days: number;
-  status: Status;
-  turnaround?: number;
-  paidDay?: number;
-  age?: number;
-}
-
-const SEED_ROWS: SeedRow[] = [
-  {
-    id: "INV-2026-0042", client_id: "cli_001", ctx: "November YouTube & Reels editing batch",
-    items: [["YouTube Long-Form Edit (15 min)", 2, 250, "svc_yt"], ["Instagram Reels / Shorts (60s)", 5, 50, "svc_reel"], ["Custom Thumbnail Design", 1, 30, "svc_thumb"]],
-    discount: 50, due_days: 7, status: "sent", turnaround: 2, age: 3,
-  },
-  {
-    id: "INV-2026-0041", client_id: "cli_002", ctx: "Kestrel docuseries ep. 3 — color pass",
-    items: [["Color Grading & Sound Design", 4, 100, "svc_grade"], ["24hr Rush Delivery Fee", 1, 75, "svc_rush"]],
-    due_days: 15, status: "pending", turnaround: 3, age: 6,
-  },
-  {
-    id: "INV-2026-0040", client_id: "cli_004", ctx: "Northline cold-open re-cut + deliverables",
-    items: [["YouTube Long-Form Edit (15 min)", 1, 250, "svc_yt"], ["Color Grading & Sound Design", 2, 100, "svc_grade"]],
-    due_days: 30, status: "paid", turnaround: 6, paidDay: 4,
-  },
-  {
-    id: "INV-2026-0039", client_id: "cli_003", ctx: "Beck & Co brand film v3 — final grade",
-    items: [["Color Grading & Sound Design", 3, 100, "svc_grade"], ["Custom Thumbnail Design", 4, 30, "svc_thumb"]],
-    discount: 25, due_days: 7, status: "overdue", turnaround: 4, age: 21,
-  },
-  {
-    id: "INV-2026-0038", client_id: "cli_005", ctx: "Loopwork shorts pack — October run",
-    items: [["Instagram Reels / Shorts (60s)", 12, 50, "svc_reel"]],
-    due_days: 7, status: "paid", turnaround: 4, paidDay: 9,
-  },
-  {
-    id: "INV-2026-0037", client_id: "cli_001", ctx: "October thumbnail refresh",
-    items: [["Custom Thumbnail Design", 8, 30, "svc_thumb"]],
-    due_days: 7, status: "paid", turnaround: 3, paidDay: 13,
-  },
-  {
-    id: "INV-2026-0036", client_id: "cli_002", ctx: "Kestrel teaser — rush delivery",
-    items: [["24hr Rush Delivery Fee", 2, 75, "svc_rush"], ["YouTube Long-Form Edit (15 min)", 1, 250, "svc_yt"]],
-    due_days: 7, status: "overdue", turnaround: 5, age: 33,
-  },
-  {
-    id: "INV-2026-0035", client_id: "cli_004", ctx: "Northline ep.2 sound design pass",
-    items: [["Color Grading & Sound Design", 2, 100, "svc_grade"]],
-    due_days: 15, status: "paid", turnaround: 8, paidDay: 17,
-  },
-  {
-    id: "INV-2026-0034", client_id: "cli_003", ctx: "Beck & Co social cutdowns",
-    items: [["Instagram Reels / Shorts (60s)", 6, 50, "svc_reel"]],
-    due_days: 7, status: "paid", turnaround: 5, paidDay: 21,
-  },
-];
+/* ------------------------------------------------------------- initial data */
 
 export function seedInvoices(): Invoice[] {
-  return SEED_ROWS.map((row, idx) => {
-    let created: Date;
-    let paid: Date | undefined;
-    if (row.status === "paid" && row.paidDay) {
-      paid = thisMonth(row.paidDay);
-      created = new Date(paid.getTime() - (row.turnaround ?? 4) * DAY);
-    } else {
-      created = new Date(Date.now() - (row.age ?? 10) * DAY);
-    }
-    const due = new Date(created.getTime() + row.due_days * DAY);
-    const seedClient = SEED_CLIENTS.find((c) => c.id === row.client_id)!;
-    return {
-      id: row.id,
-      client_id: row.client_id,
-      project_context: row.ctx,
-      currency: seedClient.currency,
-      tax_rate: seedClient.tax_rate,
-      discount: row.discount ?? 0,
-      due_days: row.due_days,
-      created_at: iso(created),
-      due_date: iso(due),
-      paid_at: paid ? iso(paid) : undefined,
-      status: row.status,
-      turnaround_days: row.turnaround ?? 0,
-      idempotency_key: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d".replace(/^/, "") + idx,
-      billing_email: seedClient.email,
-      billing_phone: seedClient.phone,
-      billing_address: seedClient.address,
-      line_items: row.items.map(([description, quantity, unit_price, preset_id], i) => ({
-        id: `li_${row.id}_${i}`,
-        description,
-        quantity,
-        unit_price,
-        preset_id,
-      })),
-    };
-  });
+  return [];
 }
 
-export const DEFAULT_NOTE = `Follow up with Priya on ep.3 PO — she asked for a 15-day term.
-Chase Beck & Co: 11 days late.
-Lock December rate card before the 25th.`;
+export const DEFAULT_NOTE = "";
 
 /* ---------------------------------------------------------------- events */
 

@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildInvoiceRowForDb,
+  computeDedupeHash,
+  isSchemaSetupError,
+  mapDbStatusToUi,
+  mapInvoiceRowToUi,
+  mapUiStatusToDb,
+  normalizeSupabaseUrl,
+  sanitizeStyleForDb,
+} from "./supabaseMappers";
+
+test("normalizeSupabaseUrl strips trailing slashes and /rest/v1 suffix", () => {
+  assert.equal(
+    normalizeSupabaseUrl("https://mkpkvbhwyitgizljkgfr.supabase.co/rest/v1/"),
+    "https://mkpkvbhwyitgizljkgfr.supabase.co",
+  );
+  assert.equal(
+    normalizeSupabaseUrl("  https://mkpkvbhwyitgizljkgfr.supabase.co/  "),
+    "https://mkpkvbhwyitgizljkgfr.supabase.co",
+  );
+});
+
+test("status mapping bridges n8n Title Case statuses and dashboard lowercase statuses", () => {
+  assert.equal(mapDbStatusToUi("Draft"), "draft");
+  assert.equal(mapDbStatusToUi("Pending Approval"), "pending");
+  assert.equal(mapDbStatusToUi("Sent"), "sent");
+  assert.equal(mapDbStatusToUi("Paid"), "paid");
+  assert.equal(mapDbStatusToUi("Overdue"), "overdue");
+  assert.equal(mapDbStatusToUi("Rejected"), "overdue");
+
+  assert.equal(mapUiStatusToDb("draft"), "Draft");
+  assert.equal(mapUiStatusToDb("pending"), "Pending Approval");
+  assert.equal(mapUiStatusToDb("sent"), "Sent");
+  assert.equal(mapUiStatusToDb("paid"), "Paid");
+  assert.equal(mapUiStatusToDb("overdue"), "Overdue");
+});
+
+test("buildInvoiceRowForDb populates all n8n invoices columns deterministically", () => {
+  const row = buildInvoiceRowForDb(
+    "user-uuid-1",
+    {
+      id: "INV-2026-0001",
+      client_id: "cli_001",
+      project_context: "YouTube editing batch",
+      currency: "USD",
+      tax_rate: 10,
+      discount: 50,
+      due_days: 7,
+      created_at: "2026-12-15T09:00:00.000Z",
+      due_date: "2026-12-22T09:00:00.000Z",
+      status: "sent",
+      line_items: [{ id: "li_1", description: "Long-Form Edit", quantity: 2, unit_price: 250 }],
+      turnaround_days: 0,
+      idempotency_key: "idem-001",
+      billing_email: "client@example.com",
+      billing_phone: "+1 555 0100",
+      billing_address: "123 Studio Way",
+    },
+    {
+      id: "cli_001",
+      name: "Alex",
+      company: "Studio Co",
+      email: "client@example.com",
+      phone: "+1 555 0100",
+      address: "123 Studio Way",
+      currency: "USD",
+      tax_rate: 10,
+    },
+  );
+
+  assert.equal(row.invoice_number, "INV-2026-0001");
+  assert.equal(row.status, "Sent");
+  assert.equal(row.subtotal, 500);
+  assert.equal(row.discount, 50);
+  assert.equal(row.tax_amount, 45);
+  assert.equal(row.grand_total, 495);
+  assert.equal(row.issue_date, "2026-12-15");
+  assert.equal(row.due_date, "2026-12-22");
+  assert.equal(row.reminder_stage, 0);
+  assert.equal(row.dedupe_hash, computeDedupeHash("client@example.com", 495, "2026-12-15"));
+});
+
+test("mapInvoiceRowToUi cleanly imports rows written directly by n8n workflow", () => {
+  const ui = mapInvoiceRowToUi({
+    invoice_id: "uuid-999",
+    invoice_number: "INV-2026-0007",
+    idempotency_key: "idem-n8n-7",
+    client_id: "cli_007",
+    client_email: "creator@studio.io",
+    project_context: "Reels package",
+    currency: "INR",
+    tax_rate: 18,
+    discount: 0,
+    issue_date: "2026-12-10",
+    due_date: "2026-12-17",
+    status: "Pending Approval",
+    line_items: [{ description: "Reels Edit", quantity: 3, unit_price: 1000 }],
+  });
+
+  assert.equal(ui.id, "INV-2026-0007");
+  assert.equal(ui.status, "pending");
+  assert.equal(ui.currency, "INR");
+  assert.equal(ui.due_days, 7);
+  assert.equal(ui.billing_email, "creator@studio.io");
+  assert.equal(ui.line_items.length, 1);
+});
+
+test("sanitizeStyleForDb rejects oversized or unsafe logo payloads and isSchemaSetupError catches 42501/PGRST205", () => {
+  const safe = sanitizeStyleForDb({
+    accentColor: "#2563EB",
+    logoDataUrl: "javascript:alert(1)",
+  });
+  assert.equal(safe.logoDataUrl, null);
+  assert.equal(safe.accentColor, "#2563EB");
+
+  assert.equal(isSchemaSetupError({ code: "42501", message: "permission denied for table invoices" }), true);
+  assert.equal(isSchemaSetupError({ code: "PGRST205", message: "Could not find the table 'public.clients'" }), true);
+  assert.equal(isSchemaSetupError({ code: "23505", message: "duplicate key value violates unique constraint" }), false);
+});

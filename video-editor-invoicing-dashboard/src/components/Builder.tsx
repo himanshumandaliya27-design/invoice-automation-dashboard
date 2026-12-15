@@ -114,7 +114,7 @@ export default function Builder({
       : [
           {
             id: `li_${Date.now()}_0`,
-            description: presets[0]?.name ?? "Editing service",
+            description: presets[0]?.name ?? "",
             quantity: 1,
             unit_price: presets[0]?.unit_price ?? 0,
             preset_id: presets[0]?.id,
@@ -145,7 +145,7 @@ export default function Builder({
           : [
               {
                 id: `li_${Date.now()}_0`,
-                description: presets[0]?.name ?? "Editing service",
+                description: presets[0]?.name ?? "",
                 quantity: 1,
                 unit_price: presets[0]?.unit_price ?? 0,
                 preset_id: presets[0]?.id,
@@ -393,7 +393,13 @@ export default function Builder({
           <div className="relative">
             <button
               type="button"
-              onClick={() => setPickerOpen((v) => !v)}
+              onClick={() => {
+                setPickerOpen((v) => {
+                  const next = !v;
+                  if (next && clients.length === 0) setAdding(true);
+                  return next;
+                });
+              }}
               aria-expanded={pickerOpen}
               className={`${inputCls} flex items-center justify-between gap-3 text-left`}
             >
@@ -406,7 +412,9 @@ export default function Builder({
                     </span>
                   </>
                 ) : (
-                  <span className="text-mute">Select a saved client…</span>
+                  <span className="text-mute">
+                    {clients.length === 0 ? "Add your first client…" : "Select a saved client…"}
+                  </span>
                 )}
               </span>
               <ChevronDown size={16} className={`shrink-0 text-mute transition ${pickerOpen ? "rotate-180" : ""}`} />
@@ -455,7 +463,11 @@ export default function Builder({
                       </li>
                     ))}
                     {filtered.length === 0 && (
-                      <li className="px-3 py-3 text-[12.5px] text-mute">No saved client matches “{query}”.</li>
+                      <li className="px-3 py-3 text-[12.5px] text-mute">
+                        {clients.length === 0
+                          ? "No saved clients yet — add one below."
+                          : `No saved client matches “${query}”.`}
+                      </li>
                     )}
                   </ul>
                   <div className="border-t border-hair p-2">
@@ -537,7 +549,7 @@ export default function Builder({
                 type="tel"
                 aria-label="Mobile Number"
                 className={inputCls}
-                placeholder="+1 (310) 555-0148"
+                placeholder="+1 (555) 000-0000"
                 value={billingPhone}
                 onChange={(e) => setBillingPhone(e.target.value)}
               />
@@ -721,7 +733,7 @@ export default function Builder({
             <Label>Project context</Label>
             <input
               className={inputCls}
-              placeholder="e.g. November YouTube & Reels editing batch"
+              placeholder="Describe the project or deliverables…"
               value={context}
               onChange={(e) => setContext(e.target.value)}
             />

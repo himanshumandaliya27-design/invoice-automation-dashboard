@@ -1,0 +1,303 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "User Workspace",
+      "description": "Private studio workspace settings, quick-edit notes, and default invoice branding owned by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the workspace owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Display name shown in the studio dashboard."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Owner email address."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 4000,
+          "description": "Quick edit sticky note text."
+        },
+        "invoiceStyle": {
+          "type": "object",
+          "description": "Default invoice customization settings (accent color, paper color, typography, header/footer, watermark logo)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace was last updated."
+        }
+      },
+      "required": ["ownerId", "displayName", "email", "note", "invoiceStyle", "createdAt", "updatedAt"]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Saved studio client record with billing defaults and contact details.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning studio user."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Client contact full name."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Client billing email address."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Client mobile or studio phone number."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240,
+          "description": "Client billing street address."
+        },
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Client company or studio name."
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "INR", "EUR", "GBP"],
+          "description": "Default billing currency."
+        },
+        "tax_rate": {
+          "type": "number",
+          "description": "Default tax percentage (0 to 100)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when client was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when client was last updated."
+        }
+      },
+      "required": ["ownerId", "name", "email", "phone", "address", "company", "currency", "tax_rate", "createdAt", "updatedAt"]
+    },
+    "ServicePreset": {
+      "title": "Service Preset",
+      "description": "Reusable video editing rate-card service item.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning studio user."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Service preset display name."
+        },
+        "unit_price": {
+          "type": "number",
+          "description": "Base unit price."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preset was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preset was last updated."
+        }
+      },
+      "required": ["ownerId", "name", "unit_price", "createdAt", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Draft or finalized studio invoice belonging to a user and referencing a saved client.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning studio user."
+        },
+        "client_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document ID of the referenced client under /users/{userId}/clients."
+        },
+        "project_context": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240,
+          "description": "Project deliverables summary."
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "INR", "EUR", "GBP"],
+          "description": "Invoice currency code."
+        },
+        "tax_rate": {
+          "type": "number",
+          "description": "Tax percentage (0 to 100)."
+        },
+        "discount": {
+          "type": "number",
+          "description": "Flat discount amount."
+        },
+        "due_days": {
+          "type": "number",
+          "description": "Payment terms in days (0 to 365)."
+        },
+        "created_at": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40,
+          "description": "ISO issue date string."
+        },
+        "due_date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40,
+          "description": "ISO due date string."
+        },
+        "paid_at": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "ISO settlement timestamp when marked paid."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "sent", "pending", "paid", "overdue"],
+          "description": "Invoice lifecycle status; 'paid' is terminal."
+        },
+        "line_items": {
+          "type": "array",
+          "description": "Bounded list (1 to 50) of itemized video editing deliverables."
+        },
+        "turnaround_days": {
+          "type": "number",
+          "description": "Days between issue and settlement."
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Immutable idempotency key for outbound webhook deduplication."
+        },
+        "billing_email": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160,
+          "description": "Snapshot of client billing email."
+        },
+        "billing_phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Snapshot of client billing mobile number."
+        },
+        "billing_address": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240,
+          "description": "Snapshot of client billing address."
+        },
+        "style": {
+          "type": "object",
+          "description": "Optional per-invoice visual customization settings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when invoice was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when invoice was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "client_id",
+        "project_context",
+        "currency",
+        "tax_rate",
+        "discount",
+        "due_days",
+        "created_at",
+        "due_date",
+        "status",
+        "line_items",
+        "turnaround_days",
+        "idempotency_key",
+        "billing_email",
+        "billing_phone",
+        "billing_address",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Owner-private studio workspace profile, sticky note, and default invoice branding."
+    },
+    "/users/{userId}/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Owner-private saved client address book and billing defaults."
+    },
+    "/users/{userId}/presets/{presetId}": {
+      "schema": { "$ref": "#/entities/ServicePreset" },
+      "description": "Owner-private reusable service rate-card presets."
+    },
+    "/users/{userId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Owner-private draft and finalized invoices referencing saved clients."
+    }
+  }
+}

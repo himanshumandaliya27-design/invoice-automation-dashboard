@@ -1,5 +1,6 @@
+import type { User } from "@supabase/supabase-js";
 import { AnimatePresence, motion } from "framer-motion";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -7,6 +8,7 @@ import {
   FilePenLine,
   FilePlus2,
   LayoutList,
+  LogOut,
   Mail,
   MapPin,
   Palette,
@@ -19,14 +21,11 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_INVOICE_STYLE,
-  SEED_CLIENTS,
-  SEED_PRESETS,
   convertDraftToFinalInvoice,
   fmtDate,
   itemsSummary,
   money,
   normalizeInvoiceStyle,
-  seedInvoices,
   totalsOf,
   type Client,
   type Invoice,
@@ -38,15 +37,36 @@ import {
   downloadClientsExcel,
   downloadInvoicePdf,
 } from "./lib/exporters";
+import { signOutUser, supabase } from "./lib/supabase";
+import {
+  checkSupabaseSchema,
+  convertDraftToFinalRow,
+  createClientRow,
+  createInvoiceRow,
+  createPresetRow,
+  deleteClientRow,
+  deleteDraftRow,
+  deletePresetRow,
+  fetchAllStudioData,
+  markInvoicePaidRow,
+  saveWorkspaceDefaultStyle,
+  saveWorkspaceNote,
+  subscribeStudioRealtime,
+  updateClientRow,
+  updateDraftRow,
+  updateInvoiceStyleRow,
+  updatePresetRow,
+} from "./lib/supabaseStore";
 import {
   DEFAULT_WEBHOOK,
   buildPayload,
   dispatchInvoice,
-  usePersistent,
   useWebhookConfig,
   uuid,
   validateWebhookUrl,
 } from "./lib/store";
+import AuthGate from "./components/AuthGate";
+import SupabaseSetupCard from "./components/SupabaseSetupCard";
 import Ledger from "./components/Ledger";
 import Builder from "./components/Builder";
 import ClientsTab from "./components/Clients";
@@ -64,10 +84,18 @@ const NAV: { key: Tab; label: string; icon: typeof LayoutList }[] = [
 const TICKS = Array.from({ length: 40 }, (_, i) => `00:${String(i).padStart(2, "0")}:00:00`);
 
 export default function App() {
-  const [clients, setClients] = usePersistent<Client[]>("cutroom.clients", SEED_CLIENTS);
-  const [presets, setPresets] = usePersistent<Preset[]>("cutroom.presets", SEED_PRESETS);
-  const [invoices, setInvoices] = usePersistent<Invoice[]>("cutroom.invoices", seedInvoices);
-  const [defaultStyle, setDefaultStyle] = usePersistent<InvoiceStyle>("cutroom.invoiceStyle", DEFAULT_INVOICE_STYLE);
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [fatalError, setFatalError] = useState<Error | null>(null);
+  const [schemaChecking, setSchemaChecking] = useState(false);
+  const [schemaIssues, setSchemaIssues] = useState<string[] | null>(null);
+
+  const [clients, setClients] = useState<Client[]>([]);
+  const [presets, setPresets] = useState<Preset[]>([]);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [note, setNote] = useState("");
+  const [defaultStyle, setDefaultStyle] = useState<InvoiceStyle>(DEFAULT_INVOICE_STYLE);
+  const [paidPreviewStyles, setPaidPreviewStyles] = useState<Record<string, InvoiceStyle>>({});
   const [cfg, setCfg] = useWebhookConfig();
 
   const [tab, setTab] = useState<Tab>("ledger");
@@ -78,21 +106,108 @@ export default function App() {
   const [urlError, setUrlError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ id: number; tone: "ok" | "err"; title: string; body?: string } | null>(null);
 
-  // Backfill phone & address for any clients loaded from older localStorage snapshots
+  const pendingClientWrites = useRef<Map<string, Promise<void>>>(new Map());
+  const userRef = useRef<User | null>(null);
+  userRef.current = user;
+
   useEffect(() => {
-    const needsBackfill = clients.some((c) => !c.phone || !c.address);
-    if (!needsBackfill) return;
-    setClients((prev) =>
-      prev.map((c) => {
-        const seed = SEED_CLIENTS.find((s) => s.id === c.id);
-        return {
-          ...c,
-          phone: c.phone || seed?.phone || "+1 (555) 010-2400",
-          address: c.address || seed?.address || "Studio Billing Address",
-        };
-      }),
-    );
-  }, [clients, setClients]);
+    let mounted = true;
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      setUser(data.session?.user ?? null);
+      setAuthReady(true);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      const nextUser = session?.user ?? null;
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        setClients([]);
+        setPresets([]);
+        setInvoices([]);
+        setNote("");
+        setDefaultStyle(DEFAULT_INVOICE_STYLE);
+        setEditingDraftId(null);
+        setBreakdown(null);
+        setSchemaIssues(null);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  const uid = user?.id ?? null;
+
+  const refreshFromSupabase = useCallback(async () => {
+    const activeUser = userRef.current;
+    if (!activeUser) return;
+    const data = await fetchAllStudioData(activeUser);
+    setNote(data.note);
+    setDefaultStyle(data.invoiceStyle);
+    setClients(data.clients);
+    setPresets(data.presets);
+    setInvoices(data.invoices);
+  }, []);
+
+  const verifyAndLoadStudio = useCallback(async () => {
+    const activeUser = userRef.current;
+    if (!activeUser) return;
+    setSchemaChecking(true);
+    try {
+      const status = await checkSupabaseSchema();
+      if (!status.ready) {
+        setSchemaIssues(status.issues);
+        return;
+      }
+      setSchemaIssues(null);
+      await refreshFromSupabase();
+    } catch (err) {
+      setFatalError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setSchemaChecking(false);
+    }
+  }, [refreshFromSupabase]);
+
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    let active = true;
+    let unsubscribeRealtime: (() => void) | null = null;
+
+    void (async () => {
+      setSchemaChecking(true);
+      try {
+        const status = await checkSupabaseSchema();
+        if (!active) return;
+        if (!status.ready) {
+          setSchemaIssues(status.issues);
+          return;
+        }
+        setSchemaIssues(null);
+        await refreshFromSupabase();
+        if (!active) return;
+        unsubscribeRealtime = subscribeStudioRealtime(uid, () => {
+          void refreshFromSupabase().catch(() => {
+            /* transient realtime refresh error */
+          });
+        });
+      } catch (err) {
+        if (active) setFatalError(err instanceof Error ? err : new Error(String(err)));
+      } finally {
+        if (active) setSchemaChecking(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (unsubscribeRealtime) unsubscribeRealtime();
+    };
+  }, [authReady, uid, refreshFromSupabase]);
 
   useEffect(() => {
     if (!toast) return;
@@ -100,68 +215,120 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
+  if (fatalError) {
+    throw fatalError;
+  }
+
+  if (!authReady) {
+    return <AuthGate loading />;
+  }
+
+  if (!user || !uid) {
+    return <AuthGate />;
+  }
+
+  if (schemaIssues && schemaIssues.length > 0) {
+    return (
+      <SupabaseSetupCard
+        userEmail={user.email ?? undefined}
+        issues={schemaIssues}
+        checking={schemaChecking}
+        onRecheck={() => void verifyAndLoadStudio()}
+      />
+    );
+  }
+
   const notify = (tone: "ok" | "err", title: string, body?: string) =>
     setToast({ id: Date.now(), tone, title, body });
 
+  const formatErr = (err: unknown) => (err instanceof Error ? err.message : "Request failed.");
+
   /* ------------------------------------------------------------ mutations */
 
+  const handleSaveNote = (next: string) => {
+    setNote(next);
+    void saveWorkspaceNote(uid, next).catch((err) => notify("err", "Could not save note", formatErr(err)));
+  };
+
   const markPaid = (id: string) => {
+    const target = invoices.find((i) => i.id === id);
+    if (!target || target.status === "paid") return;
+    const created = new Date(target.created_at).getTime();
+    const paidAt = new Date().toISOString();
+    const turnaroundDays = Math.max(1, Math.round((Date.now() - created) / 86_400_000));
     setInvoices((prev) =>
-      prev.map((i) => {
-        if (i.id !== id) return i;
-        const created = new Date(i.created_at).getTime();
-        return {
-          ...i,
-          status: "paid",
-          paid_at: new Date().toISOString(),
-          turnaround_days: Math.max(1, Math.round((Date.now() - created) / 86_400_000)),
-        };
-      }),
+      prev.map((i) => (i.id === id ? { ...i, status: "paid", paid_at: paidAt, turnaround_days: turnaroundDays } : i)),
     );
-    notify("ok", `${id} marked as paid`, "Ledger totals updated.");
+    void markInvoicePaidRow(id, paidAt, turnaroundDays)
+      .then(() => {
+        notify("ok", `${id} marked as paid`, "Synced to Supabase invoices table.");
+        return refreshFromSupabase();
+      })
+      .catch((err) => {
+        notify("err", `Could not update ${id}`, formatErr(err));
+        void refreshFromSupabase();
+      });
   };
 
   const handleDownloadPdf = (inv: Invoice) => {
     const client = clients.find((c) => c.id === inv.client_id);
-    downloadInvoicePdf(inv, client, defaultStyle);
+    const effective =
+      inv.status === "paid" && paidPreviewStyles[inv.id]
+        ? { ...inv, style: paidPreviewStyles[inv.id] }
+        : inv;
+    downloadInvoicePdf(effective, client, defaultStyle);
     notify("ok", `${inv.id}.pdf downloaded`, client ? `Billed to ${client.name}` : undefined);
   };
 
   const handleSaveDefaultStyle = (style: InvoiceStyle) => {
     const clean = normalizeInvoiceStyle(style);
     setDefaultStyle(clean);
-    notify("ok", "Default invoice style saved", "Applied automatically to new invoices.");
+    void saveWorkspaceDefaultStyle(uid, clean)
+      .then(() => notify("ok", "Default invoice style saved", "Applied automatically to new invoices."))
+      .catch((err) => notify("err", "Could not save style", formatErr(err)));
   };
 
   const handleUpdateInvoiceStyle = (
     invoiceId: string,
     updater: InvoiceStyle | ((prev: InvoiceStyle) => InvoiceStyle),
   ) => {
-    setInvoices((prev) =>
-      prev.map((i) => {
-        if (i.id !== invoiceId) return i;
-        const current = normalizeInvoiceStyle(i.style ?? defaultStyle);
-        const next = typeof updater === "function" ? updater(current) : updater;
-        return { ...i, style: normalizeInvoiceStyle(next) };
-      }),
+    const currentInv = invoices.find((i) => i.id === invoiceId);
+    if (!currentInv) return;
+    const current = normalizeInvoiceStyle(
+      (currentInv.status === "paid" ? paidPreviewStyles[invoiceId] : undefined) ??
+        currentInv.style ??
+        defaultStyle,
+    );
+    const next = normalizeInvoiceStyle(typeof updater === "function" ? updater(current) : updater);
+
+    if (currentInv.status === "paid") {
+      setPaidPreviewStyles((prev) => ({ ...prev, [invoiceId]: next }));
+      return;
+    }
+
+    setInvoices((prev) => prev.map((i) => (i.id === invoiceId ? { ...i, style: next } : i)));
+    void updateInvoiceStyleRow(invoiceId, next).catch((err) =>
+      notify("err", "Could not update invoice style", formatErr(err)),
     );
   };
 
   const handleSaveDraft = (draftInvoice: Invoice, isUpdate: boolean) => {
-    setInvoices((prev) => {
-      const exists = prev.some((i) => i.id === draftInvoice.id);
-      if (exists) {
-        return prev.map((i) => (i.id === draftInvoice.id ? draftInvoice : i));
-      }
-      return [draftInvoice, ...prev];
-    });
-    setHighlight(draftInvoice.id);
-    notify(
-      "ok",
-      isUpdate ? `${draftInvoice.id} draft updated` : `${draftInvoice.id} saved as draft`,
-      "Edit anytime or convert to a final invoice once work is complete.",
-    );
-    window.setTimeout(() => setHighlight(null), 5000);
+    const waitClient = pendingClientWrites.current.get(draftInvoice.client_id) ?? Promise.resolve();
+    const exists = isUpdate && invoices.some((i) => i.id === draftInvoice.id);
+    const client = clients.find((c) => c.id === draftInvoice.client_id);
+    void waitClient
+      .then(() => (exists ? updateDraftRow(uid, draftInvoice, client) : createInvoiceRow(uid, draftInvoice, client)))
+      .then(() => refreshFromSupabase())
+      .then(() => {
+        setHighlight(draftInvoice.id);
+        notify(
+          "ok",
+          exists ? `${draftInvoice.id} draft updated` : `${draftInvoice.id} saved as draft`,
+          "Saved in Supabase — edit anytime or convert to a final invoice.",
+        );
+        window.setTimeout(() => setHighlight(null), 5000);
+      })
+      .catch((err) => notify("err", "Could not save draft", formatErr(err)));
   };
 
   const handleEditDraft = (draft: Invoice) => {
@@ -171,10 +338,14 @@ export default function App() {
   };
 
   const handleDeleteDraft = (id: string) => {
-    setInvoices((prev) => prev.filter((i) => i.id !== id));
-    if (editingDraftId === id) setEditingDraftId(null);
-    if (breakdown?.id === id) setBreakdown(null);
-    notify("ok", `${id} deleted`, "Draft removed from ledger.");
+    void deleteDraftRow(uid, id)
+      .then(() => refreshFromSupabase())
+      .then(() => {
+        if (editingDraftId === id) setEditingDraftId(null);
+        if (breakdown?.id === id) setBreakdown(null);
+        notify("ok", `${id} deleted`, "Draft removed from Supabase.");
+      })
+      .catch((err) => notify("err", `Could not delete ${id}`, formatErr(err)));
   };
 
   const handleConvertDraft = async (draft: Invoice) => {
@@ -204,12 +375,28 @@ export default function App() {
       return;
     }
     const finalized = convertDraftToFinalInvoice(draft, invoices);
-    setInvoices((prev) => [finalized, ...prev.filter((i) => i.id !== draft.id)]);
-    if (editingDraftId === draft.id) setEditingDraftId(null);
-    if (breakdown?.id === draft.id) setBreakdown(null);
-    setHighlight(finalized.id);
-    notify("ok", `${draft.id} converted to ${finalized.id}`, "Final invoice issued and recorded in ledger.");
-    window.setTimeout(() => setHighlight(null), 7000);
+    try {
+      if (cfg.demo) {
+        await convertDraftToFinalRow(uid, draft.id, finalized, client);
+      } else {
+        await deleteDraftRow(uid, draft.id);
+        window.setTimeout(() => void refreshFromSupabase(), 3500);
+      }
+      await refreshFromSupabase();
+      if (editingDraftId === draft.id) setEditingDraftId(null);
+      if (breakdown?.id === draft.id) setBreakdown(null);
+      setHighlight(finalized.id);
+      notify(
+        "ok",
+        cfg.demo ? `${draft.id} converted to ${finalized.id}` : `${draft.id} sent to n8n workflow`,
+        cfg.demo
+          ? "Final invoice recorded in Supabase invoices table."
+          : "n8n is writing the final invoice directly into your shared Supabase database.",
+      );
+      window.setTimeout(() => setHighlight(null), 7000);
+    } catch (err) {
+      notify("err", "Could not convert draft", formatErr(err));
+    }
   };
 
   const handleExportClientsCsv = () => {
@@ -256,19 +443,44 @@ export default function App() {
     convertedFromDraftId?: string;
   }) => {
     if (r.ok && r.invoice) {
-      setInvoices((prev) => {
-        const withoutDraft = r.convertedFromDraftId ? prev.filter((i) => i.id !== r.convertedFromDraftId) : prev;
-        return [r.invoice!, ...withoutDraft];
-      });
-      if (r.convertedFromDraftId) setEditingDraftId(null);
-      setHighlight(r.invoice.id);
-      notify(
-        "ok",
-        r.convertedFromDraftId ? `${r.convertedFromDraftId} converted to ${r.invoice.id}` : `${r.invoice.id} created`,
-        r.detail || r.message,
-      );
-      window.setTimeout(() => setTab("ledger"), 1200);
-      window.setTimeout(() => setHighlight(null), 7000);
+      const inv = r.invoice;
+      const client = clients.find((c) => c.id === inv.client_id);
+      const waitClient = pendingClientWrites.current.get(inv.client_id) ?? Promise.resolve();
+
+      const persistOp = () => {
+        if (!cfg.demo) {
+          if (r.convertedFromDraftId) {
+            return deleteDraftRow(uid, r.convertedFromDraftId);
+          }
+          return Promise.resolve();
+        }
+        return r.convertedFromDraftId
+          ? convertDraftToFinalRow(uid, r.convertedFromDraftId, inv, client)
+          : createInvoiceRow(uid, inv, client);
+      };
+
+      void waitClient
+        .then(() => persistOp())
+        .then(() => refreshFromSupabase())
+        .then(() => {
+          if (r.convertedFromDraftId) setEditingDraftId(null);
+          if (!cfg.demo) {
+            window.setTimeout(() => void refreshFromSupabase(), 3500);
+          }
+          setHighlight(inv.id);
+          notify(
+            "ok",
+            !cfg.demo
+              ? "Dispatched to n8n workflow"
+              : r.convertedFromDraftId
+                ? `${r.convertedFromDraftId} converted to ${inv.id}`
+                : `${inv.id} saved to Supabase`,
+            !cfg.demo ? "n8n will insert the final row into your shared Supabase database." : r.detail || r.message,
+          );
+          window.setTimeout(() => setTab("ledger"), 1200);
+          window.setTimeout(() => setHighlight(null), 7000);
+        })
+        .catch((err) => notify("err", "Could not save invoice", formatErr(err)));
     } else {
       notify("err", r.message, r.detail);
     }
@@ -279,16 +491,61 @@ export default function App() {
     const next: Client = {
       ...c,
       id,
-      name: c.name.trim().slice(0, 120),
-      company: c.company.trim().slice(0, 120),
-      email: c.email.trim().slice(0, 160),
+      name: c.name.trim().slice(0, 120) || "Client",
+      company: c.company.trim().slice(0, 120) || "—",
+      email: c.email.trim().slice(0, 160) || "—",
       phone: c.phone.trim().slice(0, 60),
       address: c.address.trim().slice(0, 240),
       tax_rate: Math.min(100, Math.max(0, Number(c.tax_rate) || 0)),
     };
     setClients((prev) => [...prev, next]);
-    notify("ok", `${next.name} saved`, "Contact details, currency & tax now autofill on invoices.");
+    const writePromise = createClientRow(uid, next)
+      .then(() => refreshFromSupabase())
+      .then(() => notify("ok", `${next.name} saved`, "Saved to Supabase clients table."))
+      .catch((err) => {
+        setClients((prev) => prev.filter((x) => x.id !== id));
+        notify("err", "Could not save client", formatErr(err));
+      })
+      .finally(() => {
+        pendingClientWrites.current.delete(id);
+      });
+    pendingClientWrites.current.set(id, writePromise);
     return next;
+  };
+
+  const updateClient = (c: Client) => {
+    void updateClientRow(uid, c)
+      .then(() => refreshFromSupabase())
+      .then(() => notify("ok", `${c.name} updated`))
+      .catch((err) => notify("err", "Could not update client", formatErr(err)));
+  };
+
+  const deleteClient = (id: string) => {
+    void deleteClientRow(uid, id)
+      .then(() => refreshFromSupabase())
+      .then(() => notify("ok", "Client deleted"))
+      .catch((err) => notify("err", "Could not delete client", formatErr(err)));
+  };
+
+  const addPreset = (p: Omit<Preset, "id">) => {
+    const next: Preset = { ...p, id: `svc_${Date.now()}` };
+    void createPresetRow(uid, next)
+      .then(() => refreshFromSupabase())
+      .then(() => notify("ok", `${next.name} added to rate card`))
+      .catch((err) => notify("err", "Could not add preset", formatErr(err)));
+  };
+
+  const updatePreset = (p: Preset) => {
+    void updatePresetRow(uid, p)
+      .then(() => refreshFromSupabase())
+      .catch((err) => notify("err", "Could not update preset", formatErr(err)));
+  };
+
+  const deletePreset = (id: string) => {
+    void deletePresetRow(uid, id)
+      .then(() => refreshFromSupabase())
+      .then(() => notify("ok", "Service preset deleted"))
+      .catch((err) => notify("err", "Could not delete preset", formatErr(err)));
   };
 
   /* --------------------------------------------------------------- render */
@@ -301,6 +558,8 @@ export default function App() {
     setEditingDraftId(null);
     setTab("builder");
   };
+
+  const liveBreakdown = breakdown ? invoices.find((i) => i.id === breakdown.id) ?? breakdown : null;
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-paper text-ink">
@@ -359,7 +618,7 @@ export default function App() {
           })}
         </div>
 
-        <div className="mt-auto flex flex-col items-center gap-4 pb-5">
+        <div className="mt-auto flex flex-col items-center gap-3 pb-5">
           <span
             className="font-mono text-[10px] font-bold tracking-[0.3em] text-mute"
             style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}
@@ -376,6 +635,14 @@ export default function App() {
             className="flex h-11 w-11 items-center justify-center rounded-xl border border-hair text-mute transition hover:border-ink hover:text-ink"
           >
             <Settings2 size={18} />
+          </button>
+          <button
+            onClick={() => void signOutUser()}
+            title={`Sign out (${user.email ?? "account"})`}
+            aria-label="Sign out"
+            className="flex h-11 w-11 items-center justify-center rounded-xl border border-hair text-mute transition hover:border-overdue hover:text-overdue"
+          >
+            <LogOut size={17} />
           </button>
         </div>
       </nav>
@@ -395,6 +662,8 @@ export default function App() {
                 <Ledger
                   invoices={invoices}
                   clients={clients}
+                  note={note}
+                  onSaveNote={handleSaveNote}
                   highlight={highlight}
                   onNew={openBuilder}
                   onMarkPaid={markPaid}
@@ -437,11 +706,11 @@ export default function App() {
                   clients={clients}
                   presets={presets}
                   onAddClient={addClient}
-                  onUpdateClient={(c) => setClients((prev) => prev.map((x) => (x.id === c.id ? c : x)))}
-                  onDeleteClient={(id) => setClients((prev) => prev.filter((x) => x.id !== id))}
-                  onAddPreset={(p) => setPresets((prev) => [...prev, { ...p, id: `svc_${Date.now()}` }])}
-                  onUpdatePreset={(p) => setPresets((prev) => prev.map((x) => (x.id === p.id ? p : x)))}
-                  onDeletePreset={(id) => setPresets((prev) => prev.filter((x) => x.id !== id))}
+                  onUpdateClient={updateClient}
+                  onDeleteClient={deleteClient}
+                  onAddPreset={addPreset}
+                  onUpdatePreset={updatePreset}
+                  onDeletePreset={deletePreset}
                   onExportCsv={handleExportClientsCsv}
                   onExportExcel={handleExportClientsExcel}
                 />
@@ -454,7 +723,7 @@ export default function App() {
               CUT/ROOM · Editor&apos;s Invoicing Desk
             </span>
             <span className="font-mono text-[10.5px] text-mute">
-              {cfg.demo ? "Demo mode active" : "Webhook connected"}
+              {user.email} · {cfg.demo ? "Demo webhook" : "Webhook connected"}
             </span>
           </footer>
         </div>
@@ -494,28 +763,40 @@ export default function App() {
           <Settings2 size={18} />
           <span>Settings</span>
         </button>
+        <button
+          onClick={() => void signOutUser()}
+          aria-label="Sign out"
+          className="relative flex flex-1 flex-col items-center gap-1 py-2.5 text-[11px] font-bold text-mute"
+        >
+          <LogOut size={18} />
+          <span>Sign out</span>
+        </button>
       </nav>
 
       {/* -------------------------------------------------------- breakdown */}
       <Modal
-        open={Boolean(breakdown)}
+        open={Boolean(liveBreakdown)}
         onClose={() => setBreakdown(null)}
-        kicker={breakdown ? `${breakdown.currency} · ${breakdown.due_days === 0 ? "due on receipt" : `Net ${breakdown.due_days}`}` : ""}
-        title={breakdown ? `${breakdown.status === "draft" ? "Draft" : "Invoice"} ${breakdown.id}` : ""}
+        kicker={liveBreakdown ? `${liveBreakdown.currency} · ${liveBreakdown.due_days === 0 ? "due on receipt" : `Net ${liveBreakdown.due_days}`}` : ""}
+        title={liveBreakdown ? `${liveBreakdown.status === "draft" ? "Draft" : "Invoice"} ${liveBreakdown.id}` : ""}
         width="max-w-xl"
       >
-        {breakdown && (
+        {liveBreakdown && (
           <Breakdown
-            inv={invoices.find((i) => i.id === breakdown.id) ?? breakdown}
-            client={clients.find((c) => c.id === breakdown.client_id)}
+            inv={
+              liveBreakdown.status === "paid" && paidPreviewStyles[liveBreakdown.id]
+                ? { ...liveBreakdown, style: paidPreviewStyles[liveBreakdown.id] }
+                : liveBreakdown
+            }
+            client={clients.find((c) => c.id === liveBreakdown.client_id)}
             defaultStyle={defaultStyle}
-            onUpdateStyle={(nextStyle) => handleUpdateInvoiceStyle(breakdown.id, nextStyle)}
+            onUpdateStyle={(nextStyle) => handleUpdateInvoiceStyle(liveBreakdown.id, nextStyle)}
             onSaveDefaultStyle={handleSaveDefaultStyle}
-            onDownloadPdf={() => handleDownloadPdf(invoices.find((i) => i.id === breakdown.id) ?? breakdown)}
-            onResend={() => void resend(breakdown)}
-            onEditDraft={() => handleEditDraft(invoices.find((i) => i.id === breakdown.id) ?? breakdown)}
-            onConvertDraft={() => void handleConvertDraft(invoices.find((i) => i.id === breakdown.id) ?? breakdown)}
-            onDeleteDraft={() => handleDeleteDraft(breakdown.id)}
+            onDownloadPdf={() => handleDownloadPdf(liveBreakdown)}
+            onResend={() => void resend(liveBreakdown)}
+            onEditDraft={() => handleEditDraft(liveBreakdown)}
+            onConvertDraft={() => void handleConvertDraft(liveBreakdown)}
+            onDeleteDraft={() => handleDeleteDraft(liveBreakdown.id)}
             onMarkPaid={(id) => {
               markPaid(id);
               setBreakdown(null);
@@ -528,16 +809,23 @@ export default function App() {
       <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} kicker="Outbound automation" title="Webhook Settings">
         <div className="space-y-4">
           <label className="block">
-            <Label hint="HTTPS">Webhook URL</Label>
+            <Label hint="full HTTPS URL">Webhook URL</Label>
             <input
               className={`${inputCls} font-mono text-[13px]`}
+              placeholder="https://your-n8n-host/webhook/v1/invoice/create"
               value={cfg.url}
               onChange={(e) => {
                 setUrlError(null);
                 setCfg({ ...cfg, url: e.target.value });
               }}
             />
-            {urlError && <p className="mt-1.5 text-[12px] text-overdue">{urlError}</p>}
+            {urlError ? (
+              <p className="mt-1.5 text-[12px] text-overdue">{urlError}</p>
+            ) : (
+              <p className="mt-1.5 text-[11.5px] text-mute">
+                Paste your full n8n Production Webhook URL (<span className="font-mono">https://…/webhook/v1/invoice/create</span>).
+              </p>
+            )}
           </label>
           <label className="block">
             <Label hint="session only">Webhook token (optional)</Label>
@@ -553,12 +841,23 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setCfg({ ...cfg, demo: !cfg.demo })}
+            onClick={() => {
+              const nextDemo = !cfg.demo;
+              if (!nextDemo) {
+                const check = validateWebhookUrl(cfg.url);
+                if (!check.valid) {
+                  setUrlError(check.reason ?? "Enter a valid HTTPS webhook URL before turning off Demo mode.");
+                  return;
+                }
+              }
+              setUrlError(null);
+              setCfg({ ...cfg, demo: nextDemo });
+            }}
             className="flex w-full items-center justify-between rounded-lg border border-hair bg-paper/70 px-4 py-3 text-left transition hover:border-ink"
           >
             <span>
-              <span className="block text-[13px] font-bold">Demo mode</span>
-              <span className="block text-[12px] text-mute">Save invoices locally without calling an external webhook.</span>
+              <span className="block text-[13px] font-bold">Demo webhook mode</span>
+              <span className="block text-[12px] text-mute">Save invoices to your cloud database without firing an external webhook.</span>
             </span>
             <span className={`relative h-6 w-11 shrink-0 rounded-full transition ${cfg.demo ? "bg-ink" : "bg-hair"}`}>
               <motion.span layout transition={{ type: "spring", stiffness: 500, damping: 34 }} className={`absolute top-1 h-4 w-4 rounded-full bg-white ${cfg.demo ? "left-6" : "left-1"}`} />
@@ -569,10 +868,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                const check = validateWebhookUrl(cfg.url);
-                if (!check.valid) {
-                  setUrlError(check.reason ?? "Invalid webhook URL");
-                  return;
+                if (!cfg.demo || cfg.url.trim() !== "") {
+                  const check = validateWebhookUrl(cfg.url);
+                  if (!check.valid) {
+                    setUrlError(check.reason ?? "Invalid webhook URL");
+                    return;
+                  }
                 }
                 setSettingsOpen(false);
               }}

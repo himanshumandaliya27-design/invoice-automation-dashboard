@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_INVOICE_STYLE,
+  DEFAULT_NOTE,
   SEED_CLIENTS,
   convertDraftToFinalInvoice,
   hexToRgb,
@@ -11,8 +12,12 @@ import {
   nextInvoiceId,
   normalizeInvoiceStyle,
   seedInvoices,
+  stripLegacySeedClients,
+  stripLegacySeedInvoices,
+  stripLegacySeedNote,
   subtotalOf,
   totalsOf,
+  type Client,
   type Invoice,
 } from "./data";
 import {
@@ -24,7 +29,85 @@ import {
   sanitizeFilename,
   sanitizeSpreadsheetCell,
 } from "./exporters";
-import { validateWebhookUrl } from "./store";
+import { buildPayload, dispatchInvoice, formatWebhookErrorDetail, validateWebhookUrl } from "./store";
+
+const TEST_CLIENTS: Client[] = [
+  {
+    id: "cli_test_1",
+    name: "Sample Client One",
+    email: "client1@example.com",
+    phone: "+1 (555) 010-1001",
+    address: "100 Main St, Suite 10, Austin, TX 78701",
+    company: "Studio One LLC",
+    currency: "USD",
+    tax_rate: 0,
+  },
+  {
+    id: "cli_test_2",
+    name: "Sample Client Two",
+    email: "client2@example.com",
+    phone: "+44 20 7946 0000",
+    address: "10 High St, London",
+    company: "Reel & Frame Ltd",
+    currency: "GBP",
+    tax_rate: 20,
+  },
+];
+
+function makeTestInvoice(overrides?: Partial<Invoice>): Invoice {
+  return {
+    id: "INV-2026-0001",
+    client_id: TEST_CLIENTS[0].id,
+    project_context: "Channel editing package",
+    currency: "USD",
+    tax_rate: 0,
+    discount: 50,
+    due_days: 7,
+    created_at: "2026-11-01T10:00:00.000Z",
+    due_date: "2026-11-08T10:00:00.000Z",
+    status: "sent",
+    turnaround_days: 0,
+    idempotency_key: "test-idem-001",
+    billing_email: TEST_CLIENTS[0].email,
+    billing_phone: TEST_CLIENTS[0].phone,
+    billing_address: TEST_CLIENTS[0].address,
+    line_items: [
+      { id: "li_1", description: "YouTube Long-Form Edit (15 min)", quantity: 2, unit_price: 250, preset_id: "svc_yt" },
+      { id: "li_2", description: "Instagram Reels / Shorts (60s)", quantity: 4, unit_price: 50, preset_id: "svc_reel" },
+    ],
+    ...overrides,
+  };
+}
+
+test("default app data contains zero dummy clients, invoices, or notes", () => {
+  assert.equal(SEED_CLIENTS.length, 0);
+  assert.equal(seedInvoices().length, 0);
+  assert.equal(DEFAULT_NOTE, "");
+  assert.match(nextInvoiceId([]), /^INV-\d{4}-0001$/);
+  assert.match(nextDraftId([]), /^DRF-\d{4}-0001$/);
+});
+
+test("legacy seed cleanup helpers strip old dummy data while preserving user records", () => {
+  const mixedClients: Client[] = [
+    { ...TEST_CLIENTS[0], id: "cli_001" },
+    { ...TEST_CLIENTS[1], id: "cli_001_user" },
+  ];
+  const cleanedClients = stripLegacySeedClients(mixedClients);
+  assert.equal(cleanedClients.length, 1);
+  assert.equal(cleanedClients[0].id, "cli_001_user");
+
+  const mixedInvoices: Invoice[] = [
+    makeTestInvoice({ id: "INV-2026-0042", idempotency_key: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d0" }),
+    makeTestInvoice({ id: "INV-2026-0042", idempotency_key: "user-real-invoice-key" }),
+    makeTestInvoice({ id: "INV-2026-0001", idempotency_key: "user-first-invoice" }),
+  ];
+  const cleanedInvoices = stripLegacySeedInvoices(mixedInvoices);
+  assert.equal(cleanedInvoices.length, 2);
+  assert.equal(cleanedInvoices[0].idempotency_key, "user-real-invoice-key");
+
+  assert.equal(stripLegacySeedNote("Follow up with Priya on ep.3 PO"), "");
+  assert.equal(stripLegacySeedNote("Call Ravi's client on Friday"), "Call Ravi's client on Friday");
+});
 
 test("subtotalOf and totalsOf calculate invoice totals with discount and tax", () => {
   const items = [
@@ -54,10 +137,8 @@ test("money formats currencies properly", () => {
 });
 
 test("itemsSummary and nextInvoiceId generate expected strings", () => {
-  const invoices = seedInvoices();
-  assert.equal(invoices.length, 9);
-  assert.match(nextInvoiceId(invoices), /^INV-\d{4}-0043$/);
-  assert.equal(SEED_CLIENTS.length, 5);
+  const invoices = [makeTestInvoice()];
+  assert.match(nextInvoiceId(invoices), /^INV-\d{4}-0002$/);
   const summary = itemsSummary(invoices[0].line_items);
   assert.ok(summary.includes("YT Edit"));
 });
@@ -67,33 +148,33 @@ test("sanitizeSpreadsheetCell prevents CSV and Excel formula injection", () => {
   assert.equal(sanitizeSpreadsheetCell("+SUM(A1:A2)"), "'+SUM(A1:A2)");
   assert.equal(sanitizeSpreadsheetCell("-10+20"), "'-10+20");
   assert.equal(sanitizeSpreadsheetCell("@IMPORTXML()"), "'@IMPORTXML()");
-  assert.equal(sanitizeSpreadsheetCell("Rivera Media, LLC"), "Rivera Media, LLC");
-  assert.equal(escapeCsvField("Rivera Media, LLC"), '"Rivera Media, LLC"');
+  assert.equal(sanitizeSpreadsheetCell("Studio One, LLC"), "Studio One, LLC");
+  assert.equal(escapeCsvField("Studio One, LLC"), '"Studio One, LLC"');
   assert.equal(sanitizeFilename("../../etc/passwd"), "etc_passwd");
 });
 
 test("buildClientsCsv and buildClientsExcelXml export client records, contact details, and billing totals", () => {
-  const invoices = seedInvoices();
-  const csv = buildClientsCsv(SEED_CLIENTS, invoices);
+  const invoices = [makeTestInvoice()];
+  const csv = buildClientsCsv(TEST_CLIENTS, invoices);
   assert.ok(
     csv.includes(
       "Client ID,Name,Company,Email-ID,Mobile Number,Address,Currency,Tax Rate (%),Invoices,Total Billed,Paid Amount,Outstanding Amount",
     ),
   );
-  assert.ok(csv.includes("Alex Rivera"));
-  assert.ok(csv.includes("Rivera Media LLC"));
-  assert.ok(csv.includes("'+1 (310) 555-0148"));
-  assert.ok(csv.includes("742 Sunset Blvd, Suite 400, Los Angeles, CA 90028"));
+  assert.ok(csv.includes("Sample Client One"));
+  assert.ok(csv.includes("Studio One LLC"));
+  assert.ok(csv.includes("'+1 (555) 010-1001"));
+  assert.ok(csv.includes("100 Main St, Suite 10, Austin, TX 78701"));
 
-  const xml = buildClientsExcelXml(SEED_CLIENTS, invoices);
+  const xml = buildClientsExcelXml(TEST_CLIENTS, invoices);
   assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
   assert.ok(xml.includes('<Worksheet ss:Name="Clients">'));
-  assert.ok(xml.includes("Beck &amp; Co Studio"));
-  assert.ok(xml.includes("&apos;+34 911 23 45 89"));
+  assert.ok(xml.includes("Reel &amp; Frame Ltd"));
+  assert.ok(xml.includes("&apos;+44 20 7946 0000"));
 });
 
 test("draft invoice ID generation, conversion to final invoice, and export exclusion", () => {
-  const invoices = seedInvoices();
+  const invoices = [makeTestInvoice()];
   const draftId = nextDraftId(invoices);
   assert.match(draftId, /^DRF-\d{4}-0001$/);
 
@@ -105,19 +186,17 @@ test("draft invoice ID generation, conversion to final invoice, and export exclu
     style: { ...DEFAULT_INVOICE_STYLE, accentColor: "#059669" },
   };
 
-  // Draft should not inflate client export totals or nextInvoiceId
   const withDraft = [draft, ...invoices];
-  assert.match(nextInvoiceId(withDraft), /^INV-\d{4}-0043$/);
+  assert.match(nextInvoiceId(withDraft), /^INV-\d{4}-0002$/);
   assert.match(nextDraftId(withDraft), /^DRF-\d{4}-0002$/);
 
-  const baselineRow = buildClientExportRows(SEED_CLIENTS, invoices).find((r) => r.id === draft.client_id)!;
-  const withDraftRow = buildClientExportRows(SEED_CLIENTS, withDraft).find((r) => r.id === draft.client_id)!;
+  const baselineRow = buildClientExportRows(TEST_CLIENTS, invoices).find((r) => r.id === draft.client_id)!;
+  const withDraftRow = buildClientExportRows(TEST_CLIENTS, withDraft).find((r) => r.id === draft.client_id)!;
   assert.equal(withDraftRow.invoice_count, baselineRow.invoice_count);
   assert.equal(withDraftRow.total_billed, baselineRow.total_billed);
 
-  // Convert draft to final invoice
   const converted = convertDraftToFinalInvoice(draft, withDraft);
-  assert.match(converted.id, /^INV-\d{4}-0043$/);
+  assert.match(converted.id, /^INV-\d{4}-0002$/);
   assert.equal(converted.status, "sent");
   assert.equal(converted.project_context, "Season 2 Trailer Draft");
   assert.equal(converted.style?.accentColor, "#059669");
@@ -154,16 +233,14 @@ test("normalizeInvoiceStyle and hexToRgb sanitize colors, logo URLs, and bounds"
 });
 
 test("createInvoicePdf generates a valid PDF document with custom style and background logo", () => {
-  const invoices = seedInvoices();
   const validPng =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-  const customized: Invoice = {
-    ...invoices[0],
+  const customized: Invoice = makeTestInvoice({
     style: {
       ...DEFAULT_INVOICE_STYLE,
       accentColor: "#2563EB",
       paperColor: "#FAF9F6",
-      brandName: "MAYA CUT STUDIO",
+      brandName: "RAVI CUT STUDIO",
       footerNote: "Payment via wire or Stripe.",
       fontStyle: "serif",
       logoDataUrl: validPng,
@@ -171,19 +248,58 @@ test("createInvoicePdf generates a valid PDF document with custom style and back
       logoSize: 48,
       logoPosition: "center",
     },
-  };
-  const doc = createInvoicePdf(customized, SEED_CLIENTS[0]);
+  });
+  const doc = createInvoicePdf(customized, TEST_CLIENTS[0]);
   const output = doc.output();
   assert.ok(output.startsWith("%PDF-"));
   assert.ok(output.length > 600);
 });
 
-test("validateWebhookUrl blocks unsafe schemes and private/metadata hosts", () => {
-  assert.equal(validateWebhookUrl("/v1/invoice/create").valid, true);
-  assert.equal(validateWebhookUrl("https://hooks.example.com/webhook/invoice").valid, true);
+test("validateWebhookUrl blocks relative paths, unsafe schemes, and private/metadata hosts", () => {
+  assert.equal(validateWebhookUrl("/v1/invoice/create").valid, false);
+  assert.equal(validateWebhookUrl("").valid, false);
+  assert.equal(validateWebhookUrl("https://hooks.example.com/webhook/v1/invoice/create").valid, true);
   assert.equal(validateWebhookUrl("javascript:alert(1)").valid, false);
   assert.equal(validateWebhookUrl("http://127.0.0.1:8080/hook").valid, false);
   assert.equal(validateWebhookUrl("http://localhost:5678/webhook").valid, false);
   assert.equal(validateWebhookUrl("http://169.254.169.254/latest/meta-data").valid, false);
   assert.equal(validateWebhookUrl("http://192.168.1.10/webhook").valid, false);
+});
+
+test("formatWebhookErrorDetail diagnoses Netlify HTML 404 and n8n JSON 404 responses cleanly", () => {
+  const netlifyHtml =
+    '<!DOCTYPE html> <html lang="en"> <head> <meta charset="utf-8" /> <!-- This site is hosted on Netlify. --> </head> <body>Page Not Found</body> </html>';
+  const netlifyMsg = formatWebhookErrorDetail(404, netlifyHtml, "https://site.netlify.app/v1/invoice/create");
+  assert.ok(!netlifyMsg.includes("<!DOCTYPE html>"));
+  assert.ok(netlifyMsg.includes("404 HTML page"));
+  assert.ok(netlifyMsg.includes("n8n Production Webhook URL"));
+
+  const n8nJson = JSON.stringify({
+    code: 404,
+    message: 'The requested webhook "POST v1/invoice/create" is not registered.',
+    hint: "The workflow must be active for a production URL to run successfully.",
+  });
+  const n8nMsg = formatWebhookErrorDetail(404, n8nJson, "https://my-n8n.app.n8n.cloud/webhook/v1/invoice/create");
+  assert.ok(n8nMsg.includes("not registered"));
+  assert.ok(n8nMsg.includes("workflow must be active"));
+});
+
+test("dispatchInvoice works in demo mode without a URL and blocks relative live URLs", async () => {
+  const payload = buildPayload({
+    idempotency_key: "test-key-1",
+    client: TEST_CLIENTS[0],
+    line_items: [{ id: "1", description: "Edit", quantity: 1, unit_price: 250 }],
+    currency: "USD",
+    tax_rate: 0,
+    discount: 0,
+    due_days: 7,
+    project_context: "Test batch",
+  });
+
+  const demoRes = await dispatchInvoice(payload, { url: "", api_key: "", demo: true });
+  assert.equal(demoRes.ok, true);
+
+  const liveRelativeRes = await dispatchInvoice(payload, { url: "/v1/invoice/create", api_key: "", demo: false });
+  assert.equal(liveRelativeRes.ok, false);
+  assert.ok(liveRelativeRes.detail?.includes("Netlify"));
 });

@@ -1,0 +1,319 @@
+import type { User } from "@supabase/supabase-js";
+import {
+  DEFAULT_INVOICE_STYLE,
+  type Client,
+  type Invoice,
+  type InvoiceStyle,
+  type Preset,
+} from "./data";
+import { supabase } from "./supabase";
+import {
+  buildInvoiceRowForDb,
+  clampCurrency,
+  isSchemaSetupError,
+  mapClientRowToUi,
+  mapInvoiceRowToUi,
+  mapPresetRowToUi,
+  sanitizeDocId,
+  sanitizeStyleForDb,
+  type DbInvoiceRow,
+} from "./supabaseMappers";
+
+export interface WorkspaceData {
+  note: string;
+  invoiceStyle: InvoiceStyle;
+  clients: Client[];
+  presets: Preset[];
+  invoices: Invoice[];
+}
+
+export interface SchemaStatus {
+  ready: boolean;
+  issues: string[];
+}
+
+function formatSupabaseError(err: unknown, context: string): Error {
+  if (err && typeof err === "object" && "message" in err) {
+    const e = err as { message?: string; code?: string; hint?: string };
+    const parts = [e.message, e.code ? `[${e.code}]` : "", e.hint].filter(Boolean);
+    return new Error(`${context}: ${parts.join(" ")}`);
+  }
+  return new Error(`${context}: ${String(err)}`);
+}
+
+/* ----------------------------------------------------------- schema check */
+
+export async function checkSupabaseSchema(): Promise<SchemaStatus> {
+  const checks = [
+    { table: "invoices", cols: "invoice_number,owner_id,client_phone,client_address,due_days,paid_at,turnaround_days,style" },
+    { table: "clients", cols: "id,owner_id,name,email,phone,address,company,currency,tax_rate" },
+    { table: "presets", cols: "id,owner_id,name,unit_price" },
+    { table: "studio_settings", cols: "owner_id,note,invoice_style" },
+  ];
+
+  const issues: string[] = [];
+  for (const c of checks) {
+    const { error } = await supabase.from(c.table).select(c.cols).limit(1);
+    if (error) {
+      if (isSchemaSetupError(error)) {
+        issues.push(`${c.table}: ${error.message}`);
+      } else {
+        throw formatSupabaseError(error, `Checking ${c.table}`);
+      }
+    }
+  }
+
+  return { ready: issues.length === 0, issues };
+}
+
+/* -------------------------------------------------------------- bootstrap */
+
+export async function ensureStudioSettings(user: User): Promise<{ note: string; invoiceStyle: InvoiceStyle }> {
+  const { data, error } = await supabase
+    .from("studio_settings")
+    .select("note,invoice_style,display_name,email")
+    .eq("owner_id", user.id)
+    .maybeSingle();
+
+  if (error) throw formatSupabaseError(error, "Loading studio settings");
+
+  const ownerId = user.id;
+  const displayName = String(user.user_metadata?.display_name || "Ravi").trim().slice(0, 120);
+  const email = (user.email || "").trim().slice(0, 160);
+
+  if (!data) {
+    const { error: insertErr } = await supabase.from("studio_settings").insert({
+      owner_id: ownerId,
+      display_name: displayName,
+      email,
+      note: "",
+      invoice_style: sanitizeStyleForDb(DEFAULT_INVOICE_STYLE),
+    });
+    if (insertErr) throw formatSupabaseError(insertErr, "Initializing studio settings");
+    return { note: "", invoiceStyle: sanitizeStyleForDb(DEFAULT_INVOICE_STYLE) };
+  }
+
+  return {
+    note: typeof data.note === "string" ? data.note : "",
+    invoiceStyle: sanitizeStyleForDb(data.invoice_style as Partial<InvoiceStyle> | undefined),
+  };
+}
+
+export async function fetchAllStudioData(user: User): Promise<WorkspaceData> {
+  const settings = await ensureStudioSettings(user);
+
+  const [clientsRes, presetsRes, invoicesRes] = await Promise.all([
+    supabase.from("clients").select("*").eq("owner_id", user.id).order("name", { ascending: true }).limit(200),
+    supabase.from("presets").select("*").eq("owner_id", user.id).order("name", { ascending: true }).limit(200),
+    supabase.from("invoices").select("*").order("created_at", { ascending: false }).limit(250),
+  ]);
+
+  if (clientsRes.error) throw formatSupabaseError(clientsRes.error, "Loading clients");
+  if (presetsRes.error) throw formatSupabaseError(presetsRes.error, "Loading presets");
+  if (invoicesRes.error) throw formatSupabaseError(invoicesRes.error, "Loading invoices");
+
+  return {
+    note: settings.note,
+    invoiceStyle: settings.invoiceStyle,
+    clients: (clientsRes.data ?? []).map((r) => mapClientRowToUi(r as Record<string, unknown>)),
+    presets: (presetsRes.data ?? []).map((r) => mapPresetRowToUi(r as Record<string, unknown>)),
+    invoices: (invoicesRes.data ?? []).map((r) => mapInvoiceRowToUi(r as DbInvoiceRow)),
+  };
+}
+
+export function subscribeStudioRealtime(uid: string, onChange: () => void): () => void {
+  const channel = supabase
+    .channel(`cutroom-live-${uid}`)
+    .on("postgres_changes", { event: "*", schema: "public", table: "invoices" }, () => onChange())
+    .on("postgres_changes", { event: "*", schema: "public", table: "clients", filter: `owner_id=eq.${uid}` }, () => onChange())
+    .on("postgres_changes", { event: "*", schema: "public", table: "presets", filter: `owner_id=eq.${uid}` }, () => onChange())
+    .on("postgres_changes", { event: "*", schema: "public", table: "studio_settings", filter: `owner_id=eq.${uid}` }, () => onChange())
+    .subscribe();
+
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
+/* -------------------------------------------------------- studio settings */
+
+export async function saveWorkspaceNote(uid: string, note: string): Promise<void> {
+  const { error } = await supabase
+    .from("studio_settings")
+    .update({
+      note: note.slice(0, 4000),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Saving note");
+}
+
+export async function saveWorkspaceDefaultStyle(uid: string, style: InvoiceStyle): Promise<void> {
+  const { error } = await supabase
+    .from("studio_settings")
+    .update({
+      invoice_style: sanitizeStyleForDb(style),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Saving default invoice style");
+}
+
+/* ---------------------------------------------------------------- clients */
+
+export async function createClientRow(uid: string, client: Client): Promise<void> {
+  const id = sanitizeDocId(client.id, "cli");
+  const { error } = await supabase.from("clients").insert({
+    id,
+    owner_id: uid,
+    name: client.name.trim().slice(0, 120) || "Client",
+    email: client.email.trim().slice(0, 160) || "—",
+    phone: client.phone.trim().slice(0, 60),
+    address: client.address.trim().slice(0, 240),
+    company: client.company.trim().slice(0, 120) || "—",
+    currency: clampCurrency(client.currency),
+    tax_rate: Math.min(100, Math.max(0, Number(client.tax_rate) || 0)),
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw formatSupabaseError(error, "Creating client");
+}
+
+export async function updateClientRow(uid: string, client: Client): Promise<void> {
+  const id = sanitizeDocId(client.id, "cli");
+  const { error } = await supabase
+    .from("clients")
+    .update({
+      name: client.name.trim().slice(0, 120) || "Client",
+      email: client.email.trim().slice(0, 160) || "—",
+      phone: client.phone.trim().slice(0, 60),
+      address: client.address.trim().slice(0, 240),
+      company: client.company.trim().slice(0, 120) || "—",
+      currency: clampCurrency(client.currency),
+      tax_rate: Math.min(100, Math.max(0, Number(client.tax_rate) || 0)),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", id)
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Updating client");
+}
+
+export async function deleteClientRow(uid: string, clientId: string): Promise<void> {
+  const id = sanitizeDocId(clientId, "cli");
+  const { error } = await supabase.from("clients").delete().eq("id", id).eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Deleting client");
+}
+
+/* ---------------------------------------------------------------- presets */
+
+export async function createPresetRow(uid: string, preset: Preset): Promise<void> {
+  const id = sanitizeDocId(preset.id, "svc");
+  const { error } = await supabase.from("presets").insert({
+    id,
+    owner_id: uid,
+    name: preset.name.trim().slice(0, 120) || "Service",
+    unit_price: Math.min(10_000_000, Math.max(0, Number(preset.unit_price) || 0)),
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw formatSupabaseError(error, "Creating preset");
+}
+
+export async function updatePresetRow(uid: string, preset: Preset): Promise<void> {
+  const id = sanitizeDocId(preset.id, "svc");
+  const { error } = await supabase
+    .from("presets")
+    .update({
+      name: preset.name.trim().slice(0, 120) || "Service",
+      unit_price: Math.min(10_000_000, Math.max(0, Number(preset.unit_price) || 0)),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", id)
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Updating preset");
+}
+
+export async function deletePresetRow(uid: string, presetId: string): Promise<void> {
+  const id = sanitizeDocId(presetId, "svc");
+  const { error } = await supabase.from("presets").delete().eq("id", id).eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Deleting preset");
+}
+
+/* --------------------------------------------------------------- invoices */
+
+export async function createInvoiceRow(uid: string, invoice: Invoice, client?: Client): Promise<void> {
+  const row = buildInvoiceRowForDb(uid, invoice, client);
+  const { error } = await supabase.from("invoices").insert(row);
+  if (error) throw formatSupabaseError(error, "Creating invoice");
+}
+
+export async function updateDraftRow(uid: string, draft: Invoice, client?: Client): Promise<void> {
+  const id = sanitizeDocId(draft.id, "DRF");
+  const row = buildInvoiceRowForDb(uid, { ...draft, status: "draft" }, client);
+  delete row.owner_id;
+  delete row.invoice_number;
+  delete row.idempotency_key;
+  const { error } = await supabase
+    .from("invoices")
+    .update(row)
+    .eq("invoice_number", id)
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Updating draft");
+}
+
+export async function deleteDraftRow(uid: string, draftId: string): Promise<void> {
+  const id = sanitizeDocId(draftId, "DRF");
+  const { error } = await supabase
+    .from("invoices")
+    .delete()
+    .eq("invoice_number", id)
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Deleting draft");
+}
+
+export async function convertDraftToFinalRow(
+  uid: string,
+  draftId: string,
+  finalInvoice: Invoice,
+  client?: Client,
+): Promise<void> {
+  const row = buildInvoiceRowForDb(uid, finalInvoice, client);
+  const { error: insertErr } = await supabase.from("invoices").insert(row);
+  if (insertErr) throw formatSupabaseError(insertErr, "Creating final invoice");
+
+  const cleanDraftId = sanitizeDocId(draftId, "DRF");
+  const { error: delErr } = await supabase
+    .from("invoices")
+    .delete()
+    .eq("invoice_number", cleanDraftId)
+    .eq("owner_id", uid);
+  if (delErr) throw formatSupabaseError(delErr, "Removing converted draft");
+}
+
+export async function markInvoicePaidRow(
+  invoiceNumber: string,
+  paidAt: string,
+  turnaroundDays: number,
+): Promise<void> {
+  const id = sanitizeDocId(invoiceNumber, "INV");
+  const { error } = await supabase
+    .from("invoices")
+    .update({
+      status: "Paid",
+      paid_at: paidAt.slice(0, 40),
+      turnaround_days: Math.min(3650, Math.max(0, Math.round(turnaroundDays))),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("invoice_number", id);
+  if (error) throw formatSupabaseError(error, "Marking invoice paid");
+}
+
+export async function updateInvoiceStyleRow(invoiceNumber: string, style: InvoiceStyle): Promise<void> {
+  const id = sanitizeDocId(invoiceNumber, "INV");
+  const { error } = await supabase
+    .from("invoices")
+    .update({
+      style: sanitizeStyleForDb(style),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("invoice_number", id);
+  if (error) throw formatSupabaseError(error, "Updating invoice appearance");
+}
