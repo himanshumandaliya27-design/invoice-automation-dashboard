@@ -1,0 +1,28 @@
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=Asia/Kolkata
+      - TZ=Asia/Kolkata
+      # REQUIRED in n8n 2.0+ so nodes can read $env.* variables
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      # Custom variables used by your invoice workflow
+      - PDF_GENERATOR_URL=http://gotenberg:3000/forms/chromium/convert/html
+      - GDRIVE_INVOICES_FOLDER_ID=1aBcDeFgHiJkLmNoPqRsTuVwXyZ123456
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      - gotenberg
+
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    restart: unless-stopped
+    # Uncomment the ports lines below ONLY if you want to test Gotenberg from your host browser/terminal
+    # ports:
+    #   - "3000:3000"
+
+volumes:
+  n8n_data:
