@@ -161,3 +161,32 @@ test("mapInvoiceRowToUi honors custom issue_date over created_at and buildInvoic
   assert.equal(patch.due_date, "2026-12-05");
   assert.equal(patch.grand_total, 5000);
 });
+
+test("formatAuthErrorMessage provides clear troubleshooting for invalid credentials and unconfirmed emails", async () => {
+  const { formatAuthErrorMessage } = await import("./supabaseMappers");
+
+  const invalid = formatAuthErrorMessage(new Error("Invalid login credentials"));
+  assert.equal(invalid.suggestForgotOrSignup, true);
+  assert.equal(invalid.needsEmailConfirm, false);
+  assert.ok(invalid.message.includes("Forgot password?"));
+  assert.ok(invalid.message.includes("Create Account"));
+
+  const unconfirmed = formatAuthErrorMessage({ message: "Email not confirmed" });
+  assert.equal(unconfirmed.needsEmailConfirm, true);
+  assert.equal(unconfirmed.suggestForgotOrSignup, false);
+  assert.ok(unconfirmed.message.includes("confirmed"));
+
+  const generic = formatAuthErrorMessage(new Error("Network error"));
+  assert.equal(generic.message, "Network error");
+  assert.equal(generic.needsEmailConfirm, false);
+  assert.equal(generic.suggestForgotOrSignup, false);
+});
+
+test("analyzeSignupResult distinguishes active session, silent existing account, and pending confirmation", async () => {
+  const { analyzeSignupResult } = await import("./supabaseMappers");
+
+  assert.equal(analyzeSignupResult({ session: { access_token: "tok" }, user: { identities: [] } }), "signed_in");
+  assert.equal(analyzeSignupResult({ session: null, user: { identities: [] } }), "already_registered");
+  assert.equal(analyzeSignupResult({ session: null, user: { identities: [{ id: "id_1" }] } }), "confirmation_sent");
+});
+

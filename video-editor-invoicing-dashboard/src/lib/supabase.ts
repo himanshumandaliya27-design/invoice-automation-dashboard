@@ -22,7 +22,7 @@ export const supabase: SupabaseClient = createClient(SUPABASE_PROJECT_URL, SUPAB
 
 export async function signInWithEmail(email: string, password: string) {
   const { data, error } = await supabase.auth.signInWithPassword({
-    email: email.trim(),
+    email: email.trim().toLowerCase(),
     password,
   });
   if (error) throw error;
@@ -30,17 +30,57 @@ export async function signInWithEmail(email: string, password: string) {
 }
 
 export async function signUpWithEmail(email: string, password: string, displayName?: string) {
+  const redirectTo = typeof window !== "undefined" ? window.location.origin : undefined;
   const { data, error } = await supabase.auth.signUp({
-    email: email.trim(),
+    email: email.trim().toLowerCase(),
     password,
     options: {
+      emailRedirectTo: redirectTo,
       data: {
-        display_name: (displayName || "Ravi").trim().slice(0, 120),
+        display_name: (displayName || "Studio").trim().slice(0, 120),
       },
     },
   });
   if (error) throw error;
   return data;
+}
+
+export async function requestPasswordReset(email: string) {
+  const redirectTo = typeof window !== "undefined" ? window.location.origin : undefined;
+  const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+    redirectTo,
+  });
+  if (error) throw error;
+}
+
+export async function verifyRecoveryOtp(email: string, token: string) {
+  const { data, error } = await supabase.auth.verifyOtp({
+    email: email.trim().toLowerCase(),
+    token: token.trim(),
+    type: "recovery",
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function updateUserPassword(newPassword: string) {
+  const { data, error } = await supabase.auth.updateUser({
+    password: newPassword,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function resendSignupConfirmation(email: string) {
+  const redirectTo = typeof window !== "undefined" ? window.location.origin : undefined;
+  const { error } = await supabase.auth.resend({
+    type: "signup",
+    email: email.trim().toLowerCase(),
+    options: {
+      emailRedirectTo: redirectTo,
+    },
+  });
+  if (error) throw error;
 }
 
 export async function signOutUser() {

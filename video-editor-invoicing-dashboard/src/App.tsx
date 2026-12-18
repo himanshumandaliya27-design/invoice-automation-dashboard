@@ -110,6 +110,9 @@ export default function App() {
 
   const [tab, setTab] = useState<Tab>("ledger");
   const [legalDoc, setLegalDoc] = useState<LegalDocKey | null>(() => parseLegalHash(window.location.hash));
+  const [passwordRecoveryOpen, setPasswordRecoveryOpen] = useState(
+    () => window.location.hash.includes("type=recovery") || window.location.search.includes("type=recovery"),
+  );
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [duplicateTemplate, setDuplicateTemplate] = useState<Invoice | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
@@ -144,8 +147,11 @@ export default function App() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
+    } = supabase.auth.onAuthStateChange((event, session) => {
       const nextUser = session?.user ?? null;
+      if (event === "PASSWORD_RECOVERY") {
+        setPasswordRecoveryOpen(true);
+      }
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
@@ -275,6 +281,21 @@ export default function App() {
 
   if (!authReady) {
     return <AuthGate loading onOpenLegal={openLegal} />;
+  }
+
+  if (passwordRecoveryOpen) {
+    return (
+      <AuthGate
+        recoveryMode
+        onRecoveryDone={() => {
+          setPasswordRecoveryOpen(false);
+          if (window.location.hash.includes("type=recovery") || window.location.search.includes("type=recovery")) {
+            window.history.replaceState(null, "", window.location.pathname);
+          }
+        }}
+        onOpenLegal={openLegal}
+      />
+    );
   }
 
   if (!user || !uid) {

@@ -334,3 +334,58 @@ export function isSchemaSetupError(err: unknown): boolean {
     msg.includes("schema cache")
   );
 }
+
+export function formatAuthErrorMessage(err: unknown): {
+  message: string;
+  needsEmailConfirm: boolean;
+  suggestForgotOrSignup: boolean;
+} {
+  const rawMsg =
+    err && typeof err === "object" && "message" in err
+      ? String((err as { message?: string }).message || "")
+      : String(err || "");
+  const lower = rawMsg.toLowerCase();
+
+  if (lower.includes("invalid login credentials") || lower.includes("invalid_credentials")) {
+    return {
+      message:
+        "Invalid email or password. Click the eye icon to verify your password, use 'Forgot password?' to reset it, or switch to 'Create Account' if you have not registered here yet.",
+      needsEmailConfirm: false,
+      suggestForgotOrSignup: true,
+    };
+  }
+
+  if (lower.includes("email not confirmed")) {
+    return {
+      message:
+        "Your email address is not confirmed yet. Check your inbox (and spam folder) for the verification link, or resend it below.",
+      needsEmailConfirm: true,
+      suggestForgotOrSignup: false,
+    };
+  }
+
+  if (lower.includes("rate limit") || lower.includes("too many requests")) {
+    return {
+      message: "Too many login or email requests. Please wait a minute and try again.",
+      needsEmailConfirm: false,
+      suggestForgotOrSignup: false,
+    };
+  }
+
+  return {
+    message: rawMsg || "Authentication failed.",
+    needsEmailConfirm: false,
+    suggestForgotOrSignup: false,
+  };
+}
+
+export function analyzeSignupResult(res: {
+  session?: unknown;
+  user?: { identities?: unknown[] | null } | null;
+}): "signed_in" | "already_registered" | "confirmation_sent" {
+  if (res.session) return "signed_in";
+  if (Array.isArray(res.user?.identities) && res.user.identities.length === 0) {
+    return "already_registered";
+  }
+  return "confirmation_sent";
+}
