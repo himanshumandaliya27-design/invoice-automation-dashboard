@@ -126,9 +126,10 @@ create policy "invoices_update_own_or_n8n" on public.invoices
   with check (owner_id = auth.uid() or owner_id is null);
 
 drop policy if exists "invoices_delete_own_drafts" on public.invoices;
-create policy "invoices_delete_own_drafts" on public.invoices
+drop policy if exists "invoices_delete_own_or_n8n" on public.invoices;
+create policy "invoices_delete_own_or_n8n" on public.invoices
   for delete to authenticated
-  using (owner_id = auth.uid() and lower(status) = 'draft');
+  using (owner_id = auth.uid() or owner_id is null);
 
 -- Clients policies
 drop policy if exists "clients_owner_all" on public.clients;

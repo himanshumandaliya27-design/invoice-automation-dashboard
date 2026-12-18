@@ -248,6 +248,12 @@ alter table public.invoices
   add constraint invoices_status_check
   check (lower(status) in ('draft', 'pending approval', 'pending', 'sent', 'paid', 'overdue', 'rejected'));`;
 
+export const DELETE_POLICY_FIX_SQL = `drop policy if exists "invoices_delete_own_drafts" on public.invoices;
+drop policy if exists "invoices_delete_own_or_n8n" on public.invoices;
+create policy "invoices_delete_own_or_n8n" on public.invoices
+  for delete to authenticated
+  using (owner_id = auth.uid() or owner_id is null);`;
+
 async function runWithStatusFallback(
   status: Status,
   context: string,
@@ -309,6 +315,53 @@ export async function deleteDraftRow(uid: string, draftId: string): Promise<void
     .eq("invoice_number", id)
     .eq("owner_id", uid);
   if (error) throw formatSupabaseError(error, "Deleting draft");
+}
+
+export async function deleteInvoiceRow(invoiceNumber: string): Promise<void> {
+  const id = sanitizeDocId(invoiceNumber, "INV");
+  const { error, count } = await supabase
+    .from("invoices")
+    .delete({ count: "exact" })
+    .eq("invoice_number", id);
+  if (error) throw formatSupabaseError(error, "Deleting invoice");
+  if (count === 0) {
+    throw new Error(
+      `Deleting invoice: Supabase RLS blocked deleting '${id}' (invoices_delete_own_or_n8n). Run the SQL fix in Supabase SQL Editor to enable deleting any invoice.`,
+    );
+  }
+}
+
+export async function clearAllStudioData(uid: string): Promise<void> {
+  const invCountRes = await supabase
+    .from("invoices")
+    .select("invoice_number", { count: "exact", head: true });
+  if (invCountRes.error) throw formatSupabaseError(invCountRes.error, "Checking invoices");
+
+  const totalInvoices = invCountRes.count ?? 0;
+  if (totalInvoices > 0) {
+    const { error: invErr, count: deletedInvCount } = await supabase
+      .from("invoices")
+      .delete({ count: "exact" })
+      .neq("invoice_number", "");
+    if (invErr) throw formatSupabaseError(invErr, "Clearing invoices");
+    if ((deletedInvCount ?? 0) < totalInvoices) {
+      throw new Error(
+        "Clearing invoices: Supabase RLS blocked deleting finalized invoices (invoices_delete_own_or_n8n). Run the SQL fix in Supabase SQL Editor, then retry Clear All Data.",
+      );
+    }
+  }
+
+  const [cliRes, preRes, noteRes] = await Promise.all([
+    supabase.from("clients").delete().eq("owner_id", uid),
+    supabase.from("presets").delete().eq("owner_id", uid),
+    supabase
+      .from("studio_settings")
+      .update({ note: "", updated_at: new Date().toISOString() })
+      .eq("owner_id", uid),
+  ]);
+  if (cliRes.error) throw formatSupabaseError(cliRes.error, "Clearing clients");
+  if (preRes.error) throw formatSupabaseError(preRes.error, "Clearing presets");
+  if (noteRes.error) throw formatSupabaseError(noteRes.error, "Clearing workspace notes");
 }
 
 export async function convertDraftToFinalRow(

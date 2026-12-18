@@ -1,6 +1,20 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Calendar, Check, Download, Eye, FileDown, FilePenLine, Plus, RefreshCw, Search, Send, Trash2, X } from "lucide-react";
+import {
+  Calendar,
+  Check,
+  Download,
+  Eye,
+  FileDown,
+  FilePenLine,
+  FileText,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  Trash2,
+  X,
+} from "lucide-react";
 import {
   addDaysToDateInput,
   buildActivity,
@@ -11,7 +25,6 @@ import {
   isDateInRange,
   itemsSummary,
   money,
-  timecode,
   toDateInputValue,
   totalsOf,
   type Client,
@@ -20,21 +33,7 @@ import {
   type Status,
 } from "../lib/data";
 import { usePersistent } from "../lib/store";
-import {
-  ClapperSticker,
-  Counter,
-  Micro,
-  Polaroid,
-  RecPill,
-  ScissorsSticker,
-  StatusPill,
-  Tape,
-  WaveformStrip,
-  WheelSticker,
-} from "./ui";
-import bannerImg from "../assets/desk-banner.jpg";
-import frame01 from "../assets/frame-01.jpg";
-import frame02 from "../assets/frame-02.jpg";
+import { Counter, Micro, StatusPill } from "./ui";
 
 const DISPLAY_CURRENCIES: Currency[] = ["INR", "USD", "EUR", "GBP"];
 
@@ -63,7 +62,8 @@ interface Props {
   onResend: (inv: Invoice) => void;
   onEditInvoice: (inv: Invoice) => void;
   onConvertDraft: (inv: Invoice) => void;
-  onDeleteDraft: (id: string) => void;
+  onDeleteInvoice: (inv: Invoice) => void;
+  onClearAllData: () => void;
 }
 
 export default function Ledger({
@@ -80,7 +80,8 @@ export default function Ledger({
   onResend,
   onEditInvoice,
   onConvertDraft,
-  onDeleteDraft,
+  onDeleteInvoice,
+  onClearAllData,
 }: Props) {
   const [filter, setFilter] = useState<"all" | Status>("all");
   const [query, setQuery] = useState("");
@@ -165,61 +166,52 @@ export default function Ledger({
   const topMax = topClients.length ? topClients[0][1] : 1;
 
   const today = new Date();
-  const greeting = today.getHours() < 12 ? "Good morning" : today.getHours() < 18 ? "Good afternoon" : "Good evening";
+  const hasAnyData = invoices.length > 0 || clients.length > 0 || note.trim().length > 0;
 
   return (
     <div className="space-y-5 sm:space-y-6">
-      {/* ---------------------------------------------------------- banner */}
+      {/* ---------------------------------------------------------- header */}
       <motion.header
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
-        className="relative overflow-hidden rounded-2xl border border-hair bg-white shadow-sheet"
+        transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+        className="overflow-hidden rounded-2xl border border-hair bg-white shadow-sheet"
       >
-        <img
-          src={bannerImg}
-          alt=""
-          aria-hidden
-          className="absolute inset-0 h-full w-full object-cover object-center opacity-95"
-        />
-        <div className="absolute inset-0 bg-gradient-to-r from-paper via-paper/92 to-paper/35 md:via-paper/88 md:to-transparent" />
-        <div className="absolute inset-0 bg-gradient-to-t from-white/70 via-transparent to-white/30" />
-
-        <div className="relative flex flex-wrap items-end justify-between gap-6 px-4 py-5 sm:px-7 sm:py-8">
+        <div className="h-1 w-full bg-ink" aria-hidden />
+        <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-5 sm:px-7 sm:py-6">
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
-              <Micro className="text-ink">CUT/ROOM · Studio Ledger</Micro>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Micro className="text-ink">CUT/ROOM · Billing Workspace</Micro>
               <span className="hidden h-3 w-px bg-hair sm:block" />
               <span className="font-mono text-[11px] text-mute">
-                {today.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "long" })}
+                {today.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "long", year: "numeric" })}
               </span>
             </div>
-            <h1 className="mt-2.5 text-[clamp(1.55rem,3.4vw,2.6rem)] font-extrabold leading-[1.05] tracking-[-0.035em] sm:mt-3">
-              {greeting}, Ravi.
+            <h1 className="mt-2 text-[clamp(1.5rem,3vw,2.15rem)] font-extrabold leading-tight tracking-[-0.035em]">
+              Invoice &amp; Client Overview
             </h1>
-            <p className="mt-2 max-w-md text-sm text-mute">
+            <p className="mt-1.5 max-w-xl text-sm text-mute">
               {kpi.sentCount === 0 && kpi.draftCount === 0 ? (
-                <>No invoices on the desk yet — create your first invoice or save a draft.</>
+                <>Workspace is clean — create a new invoice or add a client to get started.</>
               ) : (
                 <>
-                  {kpi.sentCount} {kpi.sentCount === 1 ? "invoice" : "invoices"} on the desk —{" "}
-                  {kpi.pendingCount + kpi.overdueCount} open, {kpi.overdueCount} past due
+                  {kpi.sentCount} {kpi.sentCount === 1 ? "invoice" : "invoices"} issued —{" "}
+                  {kpi.pendingCount + kpi.overdueCount} open, {kpi.overdueCount} overdue
                   {kpi.draftCount > 0 ? `, ${kpi.draftCount} draft${kpi.draftCount === 1 ? "" : "s"}` : ""}.
                 </>
               )}
             </p>
-            <div className="mt-3.5 flex flex-wrap items-center gap-3 sm:mt-4">
-              <RecPill />
-              <WaveformStrip className="hidden opacity-40 sm:flex" />
-            </div>
           </div>
 
-          <div className="absolute right-4 top-4 hidden items-start gap-4 xl:flex">
-            <Polaroid src={frame01} caption="CUT_REEL_01.mov" rotate={-5} className="mt-8" />
-            <div className="relative mt-2">
-              <Polaroid src={frame02} caption="GRADE_REF_v3.png" rotate={4} />
-              <ClapperSticker className="absolute -left-8 -top-7" />
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onNew}
+              className="group inline-flex items-center justify-center gap-2 rounded-lg bg-ink px-4 py-2.5 text-sm font-bold text-white transition hover:bg-black active:scale-[0.98]"
+            >
+              <Plus size={16} />
+              New Invoice
+            </button>
           </div>
         </div>
       </motion.header>
@@ -233,11 +225,11 @@ export default function Ledger({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search invoice, client, project…"
             aria-label="Search invoices"
-            className="w-full rounded-full border border-hair bg-white py-2.5 pl-9 pr-4 text-sm placeholder:text-mute/80 transition focus:border-ink focus:outline-none focus:ring-2 focus:ring-ink/10"
+            className="w-full rounded-lg border border-hair bg-white py-2.5 pl-9 pr-4 text-sm placeholder:text-mute/80 transition focus:border-ink focus:outline-none focus:ring-2 focus:ring-ink/10"
           />
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-full border border-hair bg-white px-2.5 py-1.5" title="Dashboard summary currency">
+          <div className="flex items-center rounded-lg border border-hair bg-white px-2.5 py-2" title="Dashboard summary currency">
             <span className="mr-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-mute">Currency</span>
             <select
               aria-label="Dashboard display currency"
@@ -253,19 +245,23 @@ export default function Ledger({
             </select>
           </div>
           <button
-            onClick={onNew}
-            className="group inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-ink px-4 py-2.5 text-sm font-bold text-white transition hover:bg-black active:scale-[0.98] sm:flex-initial sm:px-5"
-          >
-            <Plus size={16} className="transition group-hover:rotate-90" />
-            New Invoice
-          </button>
-          <button
+            type="button"
             onClick={onExportClientsCsv}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-full border border-hair bg-white px-4 py-2.5 text-sm font-bold text-ink transition hover:border-ink active:scale-[0.98] sm:flex-initial"
+            className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-hair bg-white px-3.5 py-2 text-[13px] font-bold text-ink transition hover:border-ink active:scale-[0.98] sm:flex-initial"
           >
-            <Download size={15} />
+            <Download size={14} />
             Export Clients CSV
           </button>
+          {hasAnyData && (
+            <button
+              type="button"
+              onClick={onClearAllData}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-hair bg-white px-3.5 py-2 text-[13px] font-bold text-overdue transition hover:border-overdue"
+            >
+              <Trash2 size={14} />
+              Clear All Data
+            </button>
+          )}
         </div>
       </div>
 
@@ -275,7 +271,7 @@ export default function Ledger({
           <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular">
             {sym}<Counter value={kpi.revenue} format={(n) => n.toLocaleString(fmtLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
           </span>
-          <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">{kpi.revenueCount} invoices cleared</p>
+          <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">{kpi.revenueCount} invoices paid</p>
         </KpiCell>
 
         <KpiCell index="02" label="Pending" hint={`open · ${displayCurrency}`}>
@@ -289,7 +285,7 @@ export default function Ledger({
           index="03"
           label="Overdue"
           hint={`past due · ${displayCurrency}`}
-          flag={kpi.overdue > 0 ? <span className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-overdue opacity-70" /><span className="relative inline-flex h-2 w-2 rounded-full bg-overdue" /></span> : null}
+          flag={kpi.overdue > 0 ? <span className="relative flex h-2 w-2"><span className="relative inline-flex h-2 w-2 rounded-full bg-overdue" /></span> : null}
         >
           <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular text-overdue">
             {sym}<Counter value={kpi.overdue} format={(n) => n.toLocaleString(fmtLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
@@ -461,7 +457,7 @@ export default function Ledger({
                   )}
                   <p className="font-mono text-[11px] text-mute">{itemsSummary(inv.line_items)}</p>
 
-                  <div className="grid grid-cols-4 gap-1.5 pt-1">
+                  <div className="grid grid-cols-2 gap-1.5 pt-1 sm:grid-cols-4">
                     {inv.status === "draft" ? (
                       <>
                         <button
@@ -487,7 +483,7 @@ export default function Ledger({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeleteDraft(inv.id)}
+                          onClick={() => onDeleteInvoice(inv)}
                           className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-overdue active:bg-hair"
                         >
                           <Trash2 size={13} /> Delete
@@ -519,11 +515,10 @@ export default function Ledger({
                         </button>
                         <button
                           type="button"
-                          disabled={inv.status === "paid"}
-                          onClick={() => onMarkPaid(inv.id)}
-                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink disabled:opacity-35"
+                          onClick={() => onDeleteInvoice(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-overdue active:bg-hair"
                         >
-                          <Check size={13} /> Paid
+                          <Trash2 size={13} /> Delete
                         </button>
                       </>
                     )}
@@ -535,7 +530,7 @@ export default function Ledger({
 
           {/* --------------------------------------- Desktop Table (>= md) */}
           <div className="mt-4 hidden overflow-x-auto md:block">
-            <table className="w-full min-w-[760px] border-collapse text-left">
+            <table className="w-full min-w-[780px] border-collapse text-left">
               <thead>
                 <tr className="border-b-2 border-ink">
                   {["Invoice", "Client / Company", "Project Context", "Line Items", "Amount", "Due", "Status", "Actions"].map(
@@ -562,7 +557,7 @@ export default function Ledger({
                         initial={{ opacity: 0, y: -10 }}
                         animate={{ opacity: 1, y: 0 }}
                         exit={{ opacity: 0, y: -6 }}
-                        transition={{ duration: 0.32, delay: Math.min(idx * 0.03, 0.3), ease: [0.22, 1, 0.36, 1] }}
+                        transition={{ duration: 0.25, delay: Math.min(idx * 0.025, 0.25), ease: [0.22, 1, 0.36, 1] }}
                         className={`group border-b border-hair align-middle transition-colors last:border-b-0 ${
                           isHot ? "bg-noteA/60" : "hover:bg-paper/80"
                         }`}
@@ -618,13 +613,14 @@ export default function Ledger({
                                   icon={<Send size={15} />}
                                 />
                                 <IconBtn
-                                  title={`View breakdown ${inv.id}`}
+                                  title={`View details ${inv.id}`}
                                   onClick={() => onBreakdown(inv)}
                                   icon={<Eye size={15} />}
                                 />
                                 <IconBtn
                                   title={`Delete draft ${inv.id}`}
-                                  onClick={() => onDeleteDraft(inv.id)}
+                                  onClick={() => onDeleteInvoice(inv)}
+                                  danger
                                   icon={<Trash2 size={15} />}
                                 />
                               </>
@@ -648,7 +644,7 @@ export default function Ledger({
                                   icon={<Check size={15} />}
                                 />
                                 <IconBtn
-                                  title={`View breakdown ${inv.id}`}
+                                  title={`View details ${inv.id}`}
                                   onClick={() => onBreakdown(inv)}
                                   icon={<Eye size={15} />}
                                 />
@@ -656,6 +652,12 @@ export default function Ledger({
                                   title={`Resend ${inv.id} to webhook`}
                                   onClick={() => onResend(inv)}
                                   icon={<RefreshCw size={15} />}
+                                />
+                                <IconBtn
+                                  title={`Delete invoice ${inv.id}`}
+                                  onClick={() => onDeleteInvoice(inv)}
+                                  danger
+                                  icon={<Trash2 size={15} />}
                                 />
                               </>
                             )}
@@ -671,17 +673,16 @@ export default function Ledger({
 
           {rows.length === 0 && (
             <div className="flex flex-col items-center gap-3 px-6 py-14 text-center">
-              <div className="relative">
-                <WheelSticker />
-                <ScissorsSticker className="absolute -right-7 top-4" />
-              </div>
+              <span className="flex h-12 w-12 items-center justify-center rounded-xl border border-hair bg-paper text-mute">
+                <FileText size={22} />
+              </span>
               <p className="text-sm font-bold">{invoices.length === 0 ? "No invoices yet." : "No matching invoices."}</p>
               <p className="max-w-xs text-[13px] text-mute">
                 {invoices.length === 0
-                  ? "Create your first invoice or save a draft to start tracking your studio ledger."
+                  ? "Create your first invoice or save a draft to start tracking your billing."
                   : `Nothing matches “${query || FILTERS.find((f) => f.key === filter)?.label}”. Clear the filter or create a new invoice.`}
               </p>
-              <button onClick={onNew} className="mt-1 rounded-full bg-ink px-4 py-2 text-[12px] font-bold text-white">
+              <button onClick={onNew} className="mt-1 rounded-lg bg-ink px-4 py-2 text-[12px] font-bold text-white">
                 + New Invoice
               </button>
             </div>
@@ -689,13 +690,12 @@ export default function Ledger({
         </section>
 
         {/* ------------------------------------------------------ desk strip */}
-        <aside className="space-y-5 lg:sticky lg:top-14 lg:self-start">
-          <StickyNote note={note} onSaveNote={onSaveNote} />
+        <aside className="space-y-5 lg:sticky lg:top-6 lg:self-start">
+          <QuickNotesCard note={note} onSaveNote={onSaveNote} />
 
           <div className="overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
             <div className="flex items-center justify-between border-b border-hair px-4 py-3">
               <Micro>Recent Activity</Micro>
-              <span className="font-mono text-[10px] text-mute">TC</span>
             </div>
             {activity.length === 0 ? (
               <p className="px-4 py-6 text-center text-[12.5px] text-mute">No recent activity yet.</p>
@@ -720,9 +720,7 @@ export default function Ledger({
                     <div className="min-w-0">
                       <p className="truncate text-[12.5px] font-bold leading-tight">{a.label}</p>
                       <p className="truncate text-[11.5px] text-mute">{a.meta}</p>
-                      <p className="mt-0.5 font-mono text-[10px] text-mute/80">
-                        {timecode(a.time)} · {fmtDate(a.time)}
-                      </p>
+                      <p className="mt-0.5 font-mono text-[10px] text-mute/80">{fmtDate(a.time)}</p>
                     </div>
                   </li>
                 ))}
@@ -752,7 +750,7 @@ export default function Ledger({
                         <motion.div
                           initial={{ width: 0 }}
                           animate={{ width: `${Math.max(6, (val / topMax) * 100)}%` }}
-                          transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
+                          transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
                           className="h-full rounded-full bg-ink"
                         />
                       </div>
@@ -787,7 +785,7 @@ function KpiCell({
     <motion.div
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.45, delay: Number(index) * 0.06, ease: [0.22, 1, 0.36, 1] }}
+      transition={{ duration: 0.4, delay: Number(index) * 0.05, ease: [0.22, 1, 0.36, 1] }}
       className="bg-white px-3.5 py-3.5 sm:px-5 sm:py-4"
     >
       <div className="flex items-center gap-1.5 sm:gap-2">
@@ -806,26 +804,31 @@ function IconBtn({
   onClick,
   icon,
   disabled,
+  danger,
 }: {
   title: string;
   onClick: () => void;
   icon: React.ReactNode;
   disabled?: boolean;
+  danger?: boolean;
 }) {
   return (
     <button
+      type="button"
       title={title}
       aria-label={title}
       onClick={onClick}
       disabled={disabled}
-      className="rounded-md border border-transparent p-1.5 text-mute transition hover:border-hair hover:bg-white hover:text-ink disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:border-transparent disabled:hover:text-mute"
+      className={`rounded-md border border-transparent p-1.5 text-mute transition hover:border-hair hover:bg-white disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:border-transparent disabled:hover:text-mute ${
+        danger ? "hover:text-overdue" : "hover:text-ink"
+      }`}
     >
       {icon}
     </button>
   );
 }
 
-function StickyNote({ note, onSaveNote }: { note: string; onSaveNote: (next: string) => void }) {
+function QuickNotesCard({ note, onSaveNote }: { note: string; onSaveNote: (next: string) => void }) {
   const [text, setText] = useState(note);
   const [saved, setSaved] = useState(false);
   const lastCommitted = useRef(note);
@@ -862,35 +865,26 @@ function StickyNote({ note, onSaveNote }: { note: string; onSaveNote: (next: str
   };
 
   return (
-    <motion.div
-      initial={{ rotate: -1.8, y: 8, opacity: 0 }}
-      animate={{ rotate: -1.8, y: 0, opacity: 1 }}
-      whileHover={{ rotate: 0, y: -4 }}
-      transition={{ type: "spring", stiffness: 240, damping: 18 }}
-      className="relative bg-noteA px-4 pb-4 pt-6 shadow-lift"
-    >
-      <Tape className="-top-3 left-1/2 -ml-8 -rotate-2" width={66} />
-      <div className="flex items-center justify-between">
-        <span className="micro text-ink/60">Quick Edit Notes</span>
-        {saved && <span className="font-mono text-[9.5px] text-paid">saved</span>}
+    <div className="overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
+      <div className="flex items-center justify-between border-b border-hair px-4 py-3">
+        <Micro>Workspace Notes</Micro>
+        {saved && <span className="font-mono text-[10px] font-bold text-paid">saved</span>}
       </div>
-      <textarea
-        value={text}
-        onChange={(e) => update(e.target.value)}
-        onBlur={() => {
-          window.clearTimeout(debounceTimer.current);
-          commit(text);
-        }}
-        rows={5}
-        maxLength={4000}
-        aria-label="Quick edit notes and follow-up reminders"
-        placeholder="Follow-up reminders…"
-        className="mt-2 w-full resize-none bg-transparent font-hand text-[19px] leading-[1.35] text-ink/90 placeholder:text-ink/35 focus:outline-none"
-      />
-      <div className="mt-1 flex items-center justify-between border-t border-ink/10 pt-2">
-        <span className="micro text-ink/45">Follow-up</span>
-        <span className="font-mono text-[9.5px] text-ink/45">{text.trim().split(/\s+/).filter(Boolean).length} w</span>
+      <div className="p-4">
+        <textarea
+          value={text}
+          onChange={(e) => update(e.target.value)}
+          onBlur={() => {
+            window.clearTimeout(debounceTimer.current);
+            commit(text);
+          }}
+          rows={4}
+          maxLength={4000}
+          aria-label="Workspace notes and follow-up reminders"
+          placeholder="Add follow-up reminders or billing notes…"
+          className="w-full resize-none rounded-lg border border-hair bg-paper/50 p-3 text-[13px] leading-relaxed text-ink placeholder:text-mute/70 focus:border-ink focus:bg-white focus:outline-none"
+        />
       </div>
-    </motion.div>
+    </div>
   );
 }

@@ -8,6 +8,7 @@ import {
   FileDown,
   FilePenLine,
   FilePlus2,
+  FileText,
   LayoutList,
   LogOut,
   Mail,
@@ -16,6 +17,7 @@ import {
   Phone,
   Send,
   Settings2,
+  ShieldCheck,
   Trash2,
   Users,
   X,
@@ -39,16 +41,20 @@ import {
   downloadClientsExcel,
   downloadInvoicePdf,
 } from "./lib/exporters";
+import { legalHashFor, parseLegalHash, type LegalDocKey } from "./lib/legalDocs";
 import { signOutUser, supabase } from "./lib/supabase";
 import {
+  DELETE_POLICY_FIX_SQL,
   STATUS_CONSTRAINT_FIX_SQL,
   checkSupabaseSchema,
+  clearAllStudioData,
   convertDraftToFinalRow,
   createClientRow,
   createInvoiceRow,
   createPresetRow,
   deleteClientRow,
   deleteDraftRow,
+  deleteInvoiceRow,
   deletePresetRow,
   fetchAllStudioData,
   markInvoicePaidRow,
@@ -71,6 +77,7 @@ import {
   validateWebhookUrl,
 } from "./lib/store";
 import AuthGate from "./components/AuthGate";
+import LegalPage from "./components/LegalPage";
 import SupabaseSetupCard from "./components/SupabaseSetupCard";
 import Ledger from "./components/Ledger";
 import Builder from "./components/Builder";
@@ -85,8 +92,6 @@ const NAV: { key: Tab; label: string; icon: typeof LayoutList }[] = [
   { key: "builder", label: "New Invoice", icon: FilePlus2 },
   { key: "clients", label: "Clients", icon: Users },
 ];
-
-const TICKS = Array.from({ length: 40 }, (_, i) => `00:${String(i).padStart(2, "0")}:00:00`);
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -104,10 +109,15 @@ export default function App() {
   const [cfg, setCfg] = useWebhookConfig();
 
   const [tab, setTab] = useState<Tab>("ledger");
+  const [legalDoc, setLegalDoc] = useState<LegalDocKey | null>(() => parseLegalHash(window.location.hash));
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [duplicateTemplate, setDuplicateTemplate] = useState<Invoice | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
   const [breakdown, setBreakdown] = useState<Invoice | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Invoice | null>(null);
+  const [deletingInvoice, setDeletingInvoice] = useState(false);
+  const [clearAllOpen, setClearAllOpen] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [urlError, setUrlError] = useState<string | null>(null);
   const [testingWebhook, setTestingWebhook] = useState(false);
@@ -230,16 +240,45 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
+  useEffect(() => {
+    const onHashChange = () => setLegalDoc(parseLegalHash(window.location.hash));
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const openLegal = (doc: LegalDocKey) => {
+    setLegalDoc(doc);
+    window.history.pushState(null, "", legalHashFor(doc));
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const closeLegal = () => {
+    setLegalDoc(null);
+    window.history.pushState(null, "", `${window.location.pathname}${window.location.search}`);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   if (fatalError) {
     throw fatalError;
   }
 
+  if (legalDoc) {
+    return (
+      <LegalPage
+        docKey={legalDoc}
+        onSwitchDoc={openLegal}
+        onBack={closeLegal}
+        userEmail={user?.email}
+      />
+    );
+  }
+
   if (!authReady) {
-    return <AuthGate loading />;
+    return <AuthGate loading onOpenLegal={openLegal} />;
   }
 
   if (!user || !uid) {
-    return <AuthGate />;
+    return <AuthGate onOpenLegal={openLegal} />;
   }
 
   if (schemaIssues && schemaIssues.length > 0) {
@@ -261,7 +300,13 @@ export default function App() {
   const notifyDbError = (title: string, err: unknown) => {
     const msg = formatErr(err);
     const needsStatusSql = msg.includes("invoices_status_check") || msg.includes("23514");
-    notify("err", title, msg, needsStatusSql ? STATUS_CONSTRAINT_FIX_SQL : undefined);
+    const needsDeleteSql = msg.includes("invoices_delete_own_or_n8n") || msg.includes("42501");
+    notify(
+      "err",
+      title,
+      msg,
+      needsStatusSql ? STATUS_CONSTRAINT_FIX_SQL : needsDeleteSql ? DELETE_POLICY_FIX_SQL : undefined,
+    );
   };
 
   const scheduleWebhookSync = () => {
@@ -436,7 +481,63 @@ export default function App() {
         if (breakdown?.id === id) setBreakdown(null);
         notify("ok", `${id} deleted`, "Draft removed from Supabase.");
       })
-      .catch((err) => notify("err", `Could not delete ${id}`, formatErr(err)));
+      .catch((err) => notifyDbError(`Could not delete ${id}`, err));
+  };
+
+  const confirmDeleteInvoice = async () => {
+    if (!deleteTarget || deletingInvoice) return;
+    const target = deleteTarget;
+    setDeletingInvoice(true);
+    try {
+      if (target.status === "draft") {
+        await deleteDraftRow(uid, target.id);
+      } else {
+        await deleteInvoiceRow(target.id);
+      }
+      await refreshFromSupabase();
+      if (editingInvoiceId === target.id) {
+        setEditingInvoiceId(null);
+        setDuplicateTemplate(null);
+        setTab("ledger");
+      }
+      if (breakdown?.id === target.id) setBreakdown(null);
+      setDeleteTarget(null);
+      notify("ok", `${target.id} deleted`, "Invoice removed permanently.");
+    } catch (err) {
+      notifyDbError(`Could not delete ${target.id}`, err);
+    } finally {
+      setDeletingInvoice(false);
+    }
+  };
+
+  const confirmClearAllData = async () => {
+    if (clearingAll) return;
+    setClearingAll(true);
+    try {
+      await clearAllStudioData(uid);
+      try {
+        window.localStorage.removeItem("cutroom.displayCurrency");
+      } catch {
+        /* ignore local storage access error */
+      }
+      setInvoices([]);
+      setClients([]);
+      setPresets([]);
+      setNote("");
+      setEditingInvoiceId(null);
+      setDuplicateTemplate(null);
+      setBreakdown(null);
+      setDeleteTarget(null);
+      setClearAllOpen(false);
+      setSettingsOpen(false);
+      setTab("ledger");
+      await refreshFromSupabase();
+      notify("ok", "Workspace cleared", "All invoices, clients, presets, and notes have been deleted.");
+    } catch (err) {
+      notifyDbError("Could not clear all data", err);
+    } finally {
+      setClearingAll(false);
+    }
   };
 
   const handleConvertDraft = async (draft: Invoice) => {
@@ -664,26 +765,9 @@ export default function App() {
     <div className="min-h-screen overflow-x-hidden bg-paper text-ink">
       <div className="dot-grid pointer-events-none fixed inset-0 z-0" aria-hidden />
 
-      {/* ------------------------------------------------- timecode ruler */}
-      <div className="fixed inset-x-0 top-0 z-50 h-7 overflow-hidden border-b border-hair bg-white/85 backdrop-blur-sm">
-        <div className="flex h-full items-stretch">
-          {TICKS.map((t, i) => (
-            <span key={t} className="flex w-[168px] shrink-0 items-center gap-2 border-r border-hair pl-2">
-              <span className={`h-full w-px ${i % 5 === 0 ? "bg-ink/40" : "bg-ink/10"}`} />
-              <span className={`font-mono text-[9px] tracking-tight ${i % 5 === 0 ? "text-ink/70" : "text-mute/70"}`}>
-                {t}
-              </span>
-            </span>
-          ))}
-        </div>
-        <span className="absolute left-[34%] top-0 h-full w-[1.5px] bg-overdue" aria-hidden>
-          <span className="absolute -left-[4px] top-0 h-0 w-0 border-x-[5px] border-t-[6px] border-x-transparent border-t-overdue" />
-        </span>
-      </div>
-
       {/* ------------------------------------------------------- left rail */}
-      <nav className="fixed bottom-0 left-0 top-7 z-40 hidden w-[76px] flex-col items-center border-r border-hair bg-white md:flex">
-        <div className="mt-4 flex h-11 w-11 items-center justify-center rounded-lg bg-ink" aria-hidden>
+      <nav className="fixed bottom-0 left-0 top-0 z-40 hidden w-[76px] flex-col items-center border-r border-hair bg-white md:flex">
+        <div className="mt-5 flex h-11 w-11 items-center justify-center rounded-lg bg-ink" aria-hidden>
           <svg viewBox="0 0 24 24" className="h-5 w-5">
             <path d="M8 5.5v13l11-6.5z" fill="#FAF9F6" />
             <rect x="3" y="5" width="2" height="14" rx="1" fill="#DC2626" />
@@ -729,8 +813,8 @@ export default function App() {
               setUrlError(null);
               setSettingsOpen(true);
             }}
-            title="Webhook settings"
-            aria-label="Webhook settings"
+            title="Workspace & Webhook settings"
+            aria-label="Workspace & Webhook settings"
             className="flex h-11 w-11 items-center justify-center rounded-xl border border-hair text-mute transition hover:border-ink hover:text-ink"
           >
             <Settings2 size={18} />
@@ -747,15 +831,15 @@ export default function App() {
       </nav>
 
       {/* ------------------------------------------------------------ main */}
-      <main className="relative z-10 min-h-screen pt-7 md:pl-[76px]">
-        <div className="mx-auto max-w-[1460px] px-3.5 py-5 pb-28 sm:px-6 md:px-8 md:py-8 md:pb-8">
+      <main className="relative z-10 min-h-screen md:pl-[76px]">
+        <div className="mx-auto max-w-[1460px] px-3.5 py-5 pb-28 sm:px-6 md:px-8 md:py-7 md:pb-10">
           <AnimatePresence mode="wait">
             <motion.div
               key={tab}
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}
+              transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
             >
               {tab === "ledger" && (
                 <Ledger
@@ -772,7 +856,8 @@ export default function App() {
                   onResend={(i) => void resend(i)}
                   onEditInvoice={handleEditInvoice}
                   onConvertDraft={(d) => void handleConvertDraft(d)}
-                  onDeleteDraft={handleDeleteDraft}
+                  onDeleteInvoice={(inv) => setDeleteTarget(inv)}
+                  onClearAllData={() => setClearAllOpen(true)}
                 />
               )}
               {tab === "builder" && (
@@ -791,6 +876,7 @@ export default function App() {
                   onSaveDraft={handleSaveDraft}
                   onUpdateInvoice={handleUpdateInvoice}
                   onDeleteDraft={handleDeleteDraft}
+                  onRequestDeleteInvoice={(inv) => setDeleteTarget(inv)}
                   onAddClient={addClient}
                   onResult={handleBuilderResult}
                   onDownloadDraftPdf={handleDownloadPdf}
@@ -823,12 +909,29 @@ export default function App() {
           </AnimatePresence>
 
           <footer className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-hair pt-5 pb-4">
-            <span className="font-mono text-[10.5px] text-mute">
-              CUT/ROOM · Editor&apos;s Invoicing Desk
-            </span>
-            <span className="font-mono text-[10.5px] text-mute">
-              {user.email} · {cfg.demo ? "Demo webhook" : "Webhook connected"}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-mute">
+              <span className="font-mono font-bold text-ink">CUT/ROOM</span>
+              <span>·</span>
+              <span>Powered by Aivora AI</span>
+              <span className="hidden sm:inline">·</span>
+              <span className="hidden sm:inline">{user.email}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openLegal("privacy")}
+                className="inline-flex items-center gap-1.5 rounded-md border border-hair bg-white px-3 py-1.5 text-[11.5px] font-bold text-ink transition hover:border-ink"
+              >
+                <ShieldCheck size={13} /> Privacy Policy
+              </button>
+              <button
+                type="button"
+                onClick={() => openLegal("terms")}
+                className="inline-flex items-center gap-1.5 rounded-md border border-hair bg-white px-3 py-1.5 text-[11.5px] font-bold text-ink transition hover:border-ink"
+              >
+                <FileText size={13} /> Terms of Service
+              </button>
+            </div>
           </footer>
         </div>
       </main>
@@ -901,7 +1004,10 @@ export default function App() {
             onEditInvoice={() => handleEditInvoice(liveBreakdown)}
             onDuplicate={() => handleDuplicateInvoice(liveBreakdown)}
             onConvertDraft={() => void handleConvertDraft(liveBreakdown)}
-            onDeleteDraft={() => handleDeleteDraft(liveBreakdown.id)}
+            onDeleteInvoice={() => {
+              setBreakdown(null);
+              setDeleteTarget(liveBreakdown);
+            }}
             onMarkPaid={(id) => {
               markPaid(id);
               setBreakdown(null);
@@ -1059,6 +1165,99 @@ export default function App() {
               Reset
             </button>
           </div>
+
+          <div className="border-t border-hair pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-overdue/25 bg-overduesoft/50 px-4 py-3">
+              <div>
+                <p className="text-[12.5px] font-bold text-overdue">Clear Workspace Data</p>
+                <p className="text-[11.5px] text-mute">Remove all invoices, clients, presets, and notes cleanly.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClearAllOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-overdue bg-white px-3 py-1.5 text-[12px] font-bold text-overdue transition hover:bg-overdue hover:text-white"
+              >
+                <Trash2 size={13} /> Clear All Data
+              </button>
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* --------------------------------------------- delete invoice confirm */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => {
+          if (!deletingInvoice) setDeleteTarget(null);
+        }}
+        kicker="Confirm deletion"
+        title={deleteTarget ? `Delete ${deleteTarget.id}?` : ""}
+        width="max-w-md"
+      >
+        {deleteTarget && (
+          <div className="space-y-4">
+            <p className="text-[13.5px] leading-relaxed text-ink/80">
+              This will permanently remove <strong className="font-mono text-ink">{deleteTarget.id}</strong> (
+              {money(totalsOf(deleteTarget).total, deleteTarget.currency)}, status: {deleteTarget.status}) from your
+              workspace. This action cannot be undone.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={deletingInvoice}
+                onClick={() => void confirmDeleteInvoice()}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-overdue px-4 py-2.5 text-[13px] font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+              >
+                <Trash2 size={14} />
+                {deletingInvoice ? "Deleting…" : "Delete Permanently"}
+              </button>
+              <button
+                type="button"
+                disabled={deletingInvoice}
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* --------------------------------------------- clear all data confirm */}
+      <Modal
+        open={clearAllOpen}
+        onClose={() => {
+          if (!clearingAll) setClearAllOpen(false);
+        }}
+        kicker="Reset workspace"
+        title="Clear All Data?"
+        width="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-[13.5px] leading-relaxed text-ink/80">
+            This will permanently delete all invoices, drafts, saved clients, service presets, and notes so you can start
+            with a completely clean workspace. Your sign-in account remains active.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={clearingAll}
+              onClick={() => void confirmClearAllData()}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-overdue px-4 py-2.5 text-[13px] font-bold text-white transition hover:opacity-90 disabled:opacity-50"
+            >
+              <Trash2 size={14} />
+              {clearingAll ? "Clearing Data…" : "Yes, Clear All Data"}
+            </button>
+            <button
+              type="button"
+              disabled={clearingAll}
+              onClick={() => setClearAllOpen(false)}
+              className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink disabled:opacity-50"
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       </Modal>
 
@@ -1071,7 +1270,7 @@ export default function App() {
             animate={{ opacity: 1, x: 0, y: 0 }}
             exit={{ opacity: 0, x: 30 }}
             transition={{ type: "spring", stiffness: 380, damping: 30 }}
-            className="fixed right-4 top-11 z-[60] w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-lg border border-hair bg-white shadow-lift"
+            className="fixed right-4 top-4 z-[60] w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-lg border border-hair bg-white shadow-lift"
           >
             <div className={`h-1 w-full ${toast.tone === "ok" ? "bg-paid" : "bg-overdue"}`} />
             <div className="flex gap-3 p-4">
@@ -1117,7 +1316,7 @@ function Breakdown({
   onEditInvoice,
   onDuplicate,
   onConvertDraft,
-  onDeleteDraft,
+  onDeleteInvoice,
   onMarkPaid,
 }: {
   inv: Invoice;
@@ -1130,7 +1329,7 @@ function Breakdown({
   onEditInvoice: () => void;
   onDuplicate: () => void;
   onConvertDraft: () => void;
-  onDeleteDraft: () => void;
+  onDeleteInvoice: () => void;
   onMarkPaid: (id: string) => void;
 }) {
   const [customizeOpen, setCustomizeOpen] = useState(false);
@@ -1299,7 +1498,7 @@ function Breakdown({
           </button>
           <button
             type="button"
-            onClick={onDeleteDraft}
+            onClick={onDeleteInvoice}
             className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-overdue transition hover:border-overdue"
           >
             <Trash2 size={15} /> Delete
@@ -1343,6 +1542,13 @@ function Breakdown({
             className="rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-mute transition hover:text-ink disabled:opacity-40"
           >
             Mark paid
+          </button>
+          <button
+            type="button"
+            onClick={onDeleteInvoice}
+            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-overdue transition hover:border-overdue"
+          >
+            <Trash2 size={15} /> Delete
           </button>
         </div>
       )}

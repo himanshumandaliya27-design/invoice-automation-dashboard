@@ -33,6 +33,7 @@ export default function Clients({
 }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<Client | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [addingClient, setAddingClient] = useState(false);
   const [draft, setDraft] = useState({
     name: "",
@@ -47,13 +48,21 @@ export default function Clients({
   const [addingPreset, setAddingPreset] = useState(false);
 
   const startEdit = (c: Client) => {
+    setConfirmDeleteId(null);
     setEditing(c.id);
     setEditDraft({ ...c });
   };
 
   const commitEdit = () => {
-    if (editDraft) {
-      onUpdateClient(editDraft);
+    if (editDraft && editDraft.name.trim()) {
+      onUpdateClient({
+        ...editDraft,
+        name: editDraft.name.trim(),
+        company: editDraft.company.trim() || "—",
+        email: editDraft.email.trim() || "—",
+        phone: editDraft.phone.trim() || "—",
+        address: editDraft.address.trim() || "—",
+      });
     }
     setEditing(null);
     setEditDraft(null);
@@ -128,7 +137,7 @@ export default function Clients({
                   </label>
                   <label className="block">
                     <Label>Mobile Number</Label>
-                    <input className={inputCls} type="tel" value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} placeholder="+1 (555) 000-0000" />
+                    <input className={inputCls} type="tel" value={draft.phone} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} placeholder="+91 98765 43210" />
                   </label>
                   <label className="block sm:col-span-2">
                     <Label>Address</Label>
@@ -175,6 +184,7 @@ export default function Clients({
           <ul>
             {clients.map((c, i) => {
               const isEditing = editing === c.id;
+              const confirmingDelete = confirmDeleteId === c.id;
               return (
                 <motion.li
                   key={c.id}
@@ -219,11 +229,17 @@ export default function Clients({
                           <input className={`${inputCls} font-mono`} type="number" min={0} max={100} value={editDraft.tax_rate} onChange={(e) => setEditDraft({ ...editDraft, tax_rate: Number(e.target.value) })} />
                         </label>
                       </div>
-                      <div className="flex gap-2 sm:col-span-2">
-                        <button onClick={commitEdit} className="flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12.5px] font-bold text-white">
-                          <Check size={14} /> Done
+                      <div className="flex flex-wrap gap-2 sm:col-span-2">
+                        <button
+                          type="button"
+                          onClick={commitEdit}
+                          disabled={!editDraft.name.trim()}
+                          className="flex items-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[12.5px] font-bold text-white disabled:opacity-40"
+                        >
+                          <Check size={14} /> Update Client
                         </button>
                         <button
+                          type="button"
                           onClick={() => {
                             setEditing(null);
                             setEditDraft(null);
@@ -233,6 +249,7 @@ export default function Clients({
                           Cancel
                         </button>
                         <button
+                          type="button"
                           onClick={() => {
                             onDeleteClient(c.id);
                             setEditing(null);
@@ -255,17 +272,48 @@ export default function Clients({
                             <p className="text-[14px] font-bold leading-snug">{c.name}</p>
                             <p className="text-[12.5px] text-mute">{c.company}</p>
                           </div>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="shrink-0 rounded-md bg-paper px-2 py-1 font-mono text-[11px] text-mute">
                               {c.currency} · tax {c.tax_rate}%
                             </span>
                             <button
+                              type="button"
                               onClick={() => startEdit(c)}
-                              aria-label={`Edit ${c.name}`}
-                              className="rounded-md p-2 text-mute transition hover:bg-white hover:text-ink"
+                              aria-label={`Update ${c.name}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-hair bg-white px-2.5 py-1.5 text-[11.5px] font-bold text-ink transition hover:border-ink"
                             >
-                              <Pencil size={15} />
+                              <Pencil size={12} /> Update
                             </button>
+                            {confirmingDelete ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeleteClient(c.id);
+                                    setConfirmDeleteId(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md bg-overdue px-2.5 py-1.5 text-[11.5px] font-bold text-white transition hover:opacity-90"
+                                >
+                                  Confirm Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="rounded-md border border-hair bg-white px-2 py-1.5 text-[11.5px] font-bold text-mute hover:text-ink"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(c.id)}
+                                aria-label={`Delete ${c.name}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-hair bg-white px-2.5 py-1.5 text-[11.5px] font-bold text-overdue transition hover:border-overdue"
+                              >
+                                <Trash2 size={12} /> Delete
+                              </button>
+                            )}
                           </div>
                         </div>
 

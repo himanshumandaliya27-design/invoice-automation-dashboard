@@ -360,3 +360,28 @@ test("cloneInvoiceAsNewDraftTemplate and buildPayload preserve custom dates and 
   assert.equal(payload.invoice_meta.issue_date, "2026-12-10");
   assert.equal(payload.invoice_meta.due_date, "2026-12-22");
 });
+
+test("Aivora AI legal docs include Privacy Policy, Terms of Service, 10-day trial commercial terms, and zero bracket placeholders", async () => {
+  const { LEGAL_DOCS, legalHashFor, parseLegalHash } = await import("./legalDocs");
+
+  assert.equal(legalHashFor("privacy"), "#/privacy-policy");
+  assert.equal(legalHashFor("terms"), "#/terms-of-service");
+  assert.equal(parseLegalHash("#/privacy-policy"), "privacy");
+  assert.equal(parseLegalHash("#/terms-of-service"), "terms");
+  assert.equal(parseLegalHash("#/unknown"), null);
+
+  for (const key of ["privacy", "terms"] as const) {
+    const doc = LEGAL_DOCS[key];
+    const serialized = JSON.stringify(doc);
+    assert.equal(doc.agencyName, "Aivora AI");
+    assert.equal(doc.effectiveDate, "18 December 2026");
+    assert.equal(serialized.includes("[Full Legal Name"), false);
+    assert.equal(serialized.includes("[Business Email Address]"), false);
+    assert.equal(serialized.includes("[Website URL]"), false);
+  }
+
+  const termsText = JSON.stringify(LEGAL_DOCS.terms).toLowerCase();
+  assert.ok(termsText.includes("10-day"));
+  assert.ok(termsText.includes("setup charge"));
+  assert.ok(termsText.includes("monthly maintenance"));
+});

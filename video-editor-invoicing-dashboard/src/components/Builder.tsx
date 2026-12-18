@@ -62,6 +62,7 @@ interface Props {
   onSaveDraft: (draft: Invoice, isUpdate: boolean) => void;
   onUpdateInvoice: (invoice: Invoice, notifyWebhook: boolean) => Promise<void>;
   onDeleteDraft: (id: string) => void;
+  onRequestDeleteInvoice: (inv: Invoice) => void;
   onAddClient: (c: Omit<Client, "id">) => Client;
   onResult: (r: { ok: boolean; message: string; detail?: string; invoice?: Invoice; convertedFromDraftId?: string }) => void;
   onDownloadDraftPdf: (inv: Invoice) => void;
@@ -83,6 +84,7 @@ export default function Builder({
   onSaveDraft,
   onUpdateInvoice,
   onDeleteDraft,
+  onRequestDeleteInvoice,
   onAddClient,
   onResult,
   onDownloadDraftPdf,
@@ -291,7 +293,7 @@ export default function Builder({
       { id: `li_${Date.now()}_${prev.length}`, description: "", quantity: 1, unit_price: 0 },
     ]);
 
-  const removeItem = (id: string) => setItems((prev) => (prev.length > 1 ? prev.filter((i) => i.id !== id) : prev));
+  const removeItem = (id: string) => setItems((prev) => prev.filter((i) => i.id !== id));
 
   const valid = Boolean(client) && items.some((i) => i.description.trim() && i.quantity > 0);
   const canSaveDraft = Boolean(client);
@@ -811,10 +813,10 @@ export default function Builder({
                     </span>
                     <button
                       type="button"
-                      aria-label="Remove line item"
+                      aria-label={`Delete line item ${it.description || ""}`.trim()}
+                      title="Delete line item"
                       onClick={() => removeItem(it.id)}
-                      disabled={items.length === 1}
-                      className="ml-auto rounded-md p-2 text-mute transition hover:bg-white hover:text-overdue disabled:opacity-30 disabled:hover:text-mute"
+                      className="ml-auto inline-flex items-center gap-1 rounded-md p-2 text-mute transition hover:bg-white hover:text-overdue"
                     >
                       <Trash2 size={15} />
                     </button>
@@ -823,6 +825,12 @@ export default function Builder({
               </motion.div>
             ))}
           </AnimatePresence>
+
+          {items.length === 0 && (
+            <div className="mb-3 rounded-lg border border-dashed border-hair bg-paper/50 px-4 py-5 text-center text-[12.5px] text-mute">
+              All line items removed — add a service or custom item below.
+            </div>
+          )}
 
           <button
             type="button"
@@ -1065,14 +1073,18 @@ export default function Builder({
                 </button>
               )}
 
-              {isEditingDraft && editingInvoice && (
+              {editingInvoice && (isEditingDraft || isUpdatingExisting) && (
                 <button
                   type="button"
                   onClick={() => {
-                    onDeleteDraft(editingInvoice.id);
-                    resetToBlank();
+                    if (isEditingDraft) {
+                      onDeleteDraft(editingInvoice.id);
+                      resetToBlank();
+                    } else {
+                      onRequestDeleteInvoice(editingInvoice);
+                    }
                   }}
-                  className="flex h-11 items-center justify-center gap-1.5 rounded-lg border border-hair bg-white px-3.5 text-[13px] font-bold text-mute transition hover:border-overdue hover:text-overdue"
+                  className="flex h-11 items-center justify-center gap-1.5 rounded-lg border border-hair bg-white px-3.5 text-[13px] font-bold text-overdue transition hover:border-overdue"
                 >
                   <Trash2 size={15} /> Delete
                 </button>
@@ -1099,7 +1111,7 @@ export default function Builder({
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.4, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
-        className="min-w-0 lg:sticky lg:top-14 lg:self-start"
+        className="min-w-0 lg:sticky lg:top-6 lg:self-start"
       >
         <div className="mb-3 flex items-center justify-between">
           <Micro>Live paper preview</Micro>
