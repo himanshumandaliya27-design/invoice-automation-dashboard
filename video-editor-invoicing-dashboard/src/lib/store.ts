@@ -171,6 +171,7 @@ export function useWebhookConfig() {
 
 export interface InvoicePayload {
   idempotency_key: string;
+  invoice_number?: string;
   client: {
     client_id: string;
     name: string;
@@ -179,24 +180,35 @@ export interface InvoicePayload {
     address: string;
     company: string;
   };
-  invoice_meta: { currency: Currency; tax_rate: number; discount: number; due_days: number; project_context: string };
+  invoice_meta: {
+    currency: Currency;
+    tax_rate: number;
+    discount: number;
+    due_days: number;
+    issue_date?: string;
+    due_date?: string;
+    project_context: string;
+  };
   line_items: { description: string; quantity: number; unit_price: number }[];
 }
 
 export function buildPayload(args: {
   idempotency_key: string;
+  invoice_number?: string;
   client: Client;
   line_items: LineItem[];
   currency: Currency;
   tax_rate: number;
   discount: number;
   due_days: number;
+  issue_date?: string;
+  due_date?: string;
   project_context: string;
   billing_email?: string;
   billing_phone?: string;
   billing_address?: string;
 }): InvoicePayload {
-  return {
+  const payload: InvoicePayload = {
     idempotency_key: args.idempotency_key,
     client: {
       client_id: args.client.id,
@@ -219,6 +231,16 @@ export function buildPayload(args: {
       unit_price: Math.max(0, Number(i.unit_price) || 0),
     })),
   };
+  if (args.invoice_number) {
+    payload.invoice_number = args.invoice_number;
+  }
+  if (args.issue_date) {
+    payload.invoice_meta.issue_date = args.issue_date.slice(0, 10);
+  }
+  if (args.due_date) {
+    payload.invoice_meta.due_date = args.due_date.slice(0, 10);
+  }
+  return payload;
 }
 
 export interface DispatchResult {

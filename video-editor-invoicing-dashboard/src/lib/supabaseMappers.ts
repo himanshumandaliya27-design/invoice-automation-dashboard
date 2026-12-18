@@ -186,17 +186,19 @@ export function mapInvoiceRowToUi(row: DbInvoiceRow): Invoice {
     };
   });
 
-  const issueIso = row.created_at || (row.issue_date ? `${toIsoDateOnly(row.issue_date)}T00:00:00.000Z` : new Date().toISOString());
+  const issueIso = row.issue_date
+    ? `${toIsoDateOnly(row.issue_date)}T00:00:00.000Z`
+    : row.created_at || new Date().toISOString();
   const dueIso = row.due_date
     ? row.due_date.includes("T")
-      ? row.due_date
+      ? `${toIsoDateOnly(row.due_date)}T00:00:00.000Z`
       : `${toIsoDateOnly(row.due_date)}T00:00:00.000Z`
     : issueIso;
 
   const computedDueDays =
     typeof row.due_days === "number" && Number.isFinite(row.due_days)
       ? row.due_days
-      : Math.max(0, Math.round((new Date(dueIso).getTime() - new Date(issueIso).getTime()) / 86_400_000));
+      : Math.max(0, Math.round((Date.parse(dueIso) - Date.parse(`${toIsoDateOnly(issueIso)}T00:00:00.000Z`)) / 86_400_000));
 
   return {
     id: String(row.invoice_number || row.invoice_id || `INV-${Date.now()}`),
@@ -272,6 +274,26 @@ export function buildInvoiceRowForDb(
     style: sanitizeStyleForDb(invoice.style ?? DEFAULT_INVOICE_STYLE),
     updated_at: new Date().toISOString(),
   };
+}
+
+export function buildInvoiceUpdateForDb(
+  ownerId: string,
+  invoice: Invoice,
+  client?: Client,
+): Record<string, unknown> {
+  const row = buildInvoiceRowForDb(ownerId, invoice, client);
+  delete row.owner_id;
+  delete row.invoice_number;
+  delete row.idempotency_key;
+  delete row.reminder_stage;
+  row.audit_log = [
+    {
+      at: new Date().toISOString(),
+      source: "web_dashboard",
+      action: invoice.status === "draft" ? "draft_updated" : "invoice_updated",
+    },
+  ];
+  return row;
 }
 
 export function mapClientRowToUi(raw: Record<string, unknown>): Client {

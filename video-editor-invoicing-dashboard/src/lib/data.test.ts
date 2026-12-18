@@ -4,8 +4,16 @@ import {
   DEFAULT_INVOICE_STYLE,
   DEFAULT_NOTE,
   SEED_CLIENTS,
+  addDaysToDateInput,
+  cloneInvoiceAsNewDraftTemplate,
+  convertCurrency,
   convertDraftToFinalInvoice,
+  currencySymbol,
+  dateInputToIso,
+  diffDaysBetweenDateInputs,
+  fmtDate,
   hexToRgb,
+  isDateInRange,
   itemsSummary,
   money,
   nextDraftId,
@@ -16,6 +24,7 @@ import {
   stripLegacySeedInvoices,
   stripLegacySeedNote,
   subtotalOf,
+  toDateInputValue,
   totalsOf,
   type Client,
   type Invoice,
@@ -303,4 +312,51 @@ test("dispatchInvoice works in demo mode without a URL and blocks relative live 
   const liveRelativeRes = await dispatchInvoice(payload, { url: "/v1/invoice/create", api_key: "", demo: false });
   assert.equal(liveRelativeRes.ok, false);
   assert.ok(liveRelativeRes.detail?.includes("Netlify"));
+});
+
+test("customized date helpers calculate, format, and filter ranges accurately without timezone drift", () => {
+  assert.equal(toDateInputValue("2026-12-01T00:00:00.000Z"), "2026-12-01");
+  assert.equal(fmtDate("2026-12-01T00:00:00.000Z"), "01 Dec 2026");
+  assert.equal(addDaysToDateInput("2026-12-15", 10), "2026-12-25");
+  assert.equal(diffDaysBetweenDateInputs("2026-12-15", "2026-12-25"), 10);
+  assert.equal(diffDaysBetweenDateInputs("2026-12-25", "2026-12-15"), 0);
+  assert.equal(dateInputToIso("2026-12-25"), "2026-12-25T00:00:00.000Z");
+
+  assert.equal(isDateInRange("2026-12-18T14:00:00.000Z", "2026-12-01", "2026-12-31"), true);
+  assert.equal(isDateInRange("2026-11-30T14:00:00.000Z", "2026-12-01", "2026-12-31"), false);
+  assert.equal(isDateInRange("2027-01-01T00:00:00.000Z", "2026-12-01", "2026-12-31"), false);
+});
+
+test("INR currency conversion, symbol lookup, and en-IN formatting work accurately", () => {
+  assert.equal(currencySymbol("INR"), "₹");
+  assert.equal(money(100000, "INR"), "₹1,00,000.00");
+  assert.equal(convertCurrency(5000, "INR", "INR"), 5000);
+  assert.equal(convertCurrency(100, "USD", "INR"), 8400);
+});
+
+test("cloneInvoiceAsNewDraftTemplate and buildPayload preserve custom dates and items cleanly", () => {
+  const original = makeTestInvoice({ currency: "INR", due_days: 20 });
+  const cloned = cloneInvoiceAsNewDraftTemplate(original, "idem-clone-1", new Date("2026-12-18T00:00:00.000Z"));
+  assert.equal(cloned.id, "");
+  assert.equal(cloned.idempotency_key, "idem-clone-1");
+  assert.equal(toDateInputValue(cloned.created_at), "2026-12-18");
+  assert.equal(toDateInputValue(cloned.due_date), "2027-01-07");
+  assert.equal(cloned.line_items.length, original.line_items.length);
+
+  const payload = buildPayload({
+    idempotency_key: "idem-custom-dates",
+    invoice_number: "INV-2026-0099",
+    client: TEST_CLIENTS[0],
+    line_items: original.line_items,
+    currency: "INR",
+    tax_rate: 18,
+    discount: 0,
+    due_days: 12,
+    issue_date: "2026-12-10",
+    due_date: "2026-12-22",
+    project_context: "Custom dates batch",
+  });
+  assert.equal(payload.invoice_number, "INV-2026-0099");
+  assert.equal(payload.invoice_meta.issue_date, "2026-12-10");
+  assert.equal(payload.invoice_meta.due_date, "2026-12-22");
 });

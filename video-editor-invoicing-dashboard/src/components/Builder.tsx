@@ -18,11 +18,15 @@ import {
 } from "lucide-react";
 import {
   DUE_TERMS,
+  addDaysToDateInput,
+  dateInputToIso,
+  diffDaysBetweenDateInputs,
   fmtDate,
   money,
   nextDraftId,
   nextInvoiceId,
   normalizeInvoiceStyle,
+  toDateInputValue,
   totalsOf,
   type Client,
   type Currency,
@@ -30,12 +34,21 @@ import {
   type InvoiceStyle,
   type LineItem,
   type Preset,
+  type Status,
 } from "../lib/data";
 import { buildPayload, dispatchInvoice, uuid, type WebhookConfig } from "../lib/store";
 import { Counter, Label, Micro, inputCls } from "./ui";
 import InvoiceCustomizer, { InvoiceWatermarkLayer, fontClassForStyle } from "./InvoiceCustomizer";
 
 type Phase = "idle" | "sending" | "sent" | "error";
+type TermMode = "0" | "7" | "15" | "30" | "custom";
+
+function inferTermMode(dueDays: number): TermMode {
+  if (dueDays === 0 || dueDays === 7 || dueDays === 15 || dueDays === 30) {
+    return String(dueDays) as TermMode;
+  }
+  return "custom";
+}
 
 interface Props {
   clients: Client[];
@@ -43,10 +56,11 @@ interface Props {
   invoices: Invoice[];
   cfg: WebhookConfig;
   defaultStyle: InvoiceStyle;
-  editingDraft: Invoice | null;
+  editingInvoice: Invoice | null;
   onSaveDefaultStyle: (style: InvoiceStyle) => void;
   onSelectDraft: (draft: Invoice | null) => void;
   onSaveDraft: (draft: Invoice, isUpdate: boolean) => void;
+  onUpdateInvoice: (invoice: Invoice, notifyWebhook: boolean) => Promise<void>;
   onDeleteDraft: (id: string) => void;
   onAddClient: (c: Omit<Client, "id">) => Client;
   onResult: (r: { ok: boolean; message: string; detail?: string; invoice?: Invoice; convertedFromDraftId?: string }) => void;
@@ -55,7 +69,7 @@ interface Props {
   onCancel: () => void;
 }
 
-const CURRENCIES: Currency[] = ["USD", "INR", "EUR", "GBP"];
+const CURRENCIES: Currency[] = ["INR", "USD", "EUR", "GBP"];
 
 export default function Builder({
   clients,
@@ -63,10 +77,11 @@ export default function Builder({
   invoices,
   cfg,
   defaultStyle,
-  editingDraft,
+  editingInvoice,
   onSaveDefaultStyle,
   onSelectDraft,
   onSaveDraft,
+  onUpdateInvoice,
   onDeleteDraft,
   onAddClient,
   onResult,
@@ -76,8 +91,11 @@ export default function Builder({
 }: Props) {
   const savedDrafts = useMemo(() => invoices.filter((i) => i.status === "draft"), [invoices]);
 
-  const initialClient = editingDraft
-    ? clients.find((c) => c.id === editingDraft.client_id) ?? clients[0]
+  const isUpdatingExisting = Boolean(editingInvoice && editingInvoice.id && editingInvoice.status !== "draft");
+  const isEditingDraft = Boolean(editingInvoice && editingInvoice.id && editingInvoice.status === "draft");
+
+  const initialClient = editingInvoice
+    ? clients.find((c) => c.id === editingInvoice.client_id) ?? clients[0]
     : clients[0];
 
   const [clientId, setClientId] = useState(initialClient?.id ?? "");
@@ -90,27 +108,43 @@ export default function Builder({
     phone: "",
     address: "",
     company: "",
-    currency: "USD" as Currency,
+    currency: "INR" as Currency,
     tax_rate: 0,
   });
 
   const client = clients.find((c) => c.id === clientId);
 
-  const [billingEmail, setBillingEmail] = useState(editingDraft?.billing_email ?? initialClient?.email ?? "");
-  const [billingPhone, setBillingPhone] = useState(editingDraft?.billing_phone ?? initialClient?.phone ?? "");
-  const [billingAddress, setBillingAddress] = useState(editingDraft?.billing_address ?? initialClient?.address ?? "");
+  const [billingEmail, setBillingEmail] = useState(editingInvoice?.billing_email ?? initialClient?.email ?? "");
+  const [billingPhone, setBillingPhone] = useState(editingInvoice?.billing_phone ?? initialClient?.phone ?? "");
+  const [billingAddress, setBillingAddress] = useState(editingInvoice?.billing_address ?? initialClient?.address ?? "");
 
-  const [currency, setCurrency] = useState<Currency>(editingDraft?.currency ?? initialClient?.currency ?? "USD");
-  const [taxRate, setTaxRate] = useState(editingDraft?.tax_rate ?? initialClient?.tax_rate ?? 0);
-  const [discount, setDiscount] = useState(editingDraft?.discount ?? 0);
-  const [dueDays, setDueDays] = useState(editingDraft?.due_days ?? 7);
-  const [context, setContext] = useState(editingDraft?.project_context ?? "");
-  const [style, setStyle] = useState<InvoiceStyle>(() => normalizeInvoiceStyle(editingDraft?.style ?? defaultStyle));
+  const [currency, setCurrency] = useState<Currency>(editingInvoice?.currency ?? initialClient?.currency ?? "INR");
+  const [taxRate, setTaxRate] = useState(editingInvoice?.tax_rate ?? initialClient?.tax_rate ?? 0);
+  const [discount, setDiscount] = useState(editingInvoice?.discount ?? 0);
+
+  const initIssueDate = editingInvoice?.created_at
+    ? toDateInputValue(editingInvoice.created_at)
+    : toDateInputValue(new Date());
+  const initDueDays = editingInvoice?.due_days ?? 7;
+  const initDueDate = editingInvoice?.due_date
+    ? toDateInputValue(editingInvoice.due_date)
+    : addDaysToDateInput(initIssueDate, initDueDays);
+
+  const [issueDateStr, setIssueDateStr] = useState(initIssueDate);
+  const [dueDateStr, setDueDateStr] = useState(initDueDate < initIssueDate ? initIssueDate : initDueDate);
+  const [termMode, setTermMode] = useState<TermMode>(() =>
+    inferTermMode(diffDaysBetweenDateInputs(initIssueDate, initDueDate < initIssueDate ? initIssueDate : initDueDate)),
+  );
+  const [invoiceStatus, setInvoiceStatus] = useState<Status>(
+    editingInvoice && editingInvoice.status !== "draft" ? editingInvoice.status : "sent",
+  );
+  const [context, setContext] = useState(editingInvoice?.project_context ?? "");
+  const [style, setStyle] = useState<InvoiceStyle>(() => normalizeInvoiceStyle(editingInvoice?.style ?? defaultStyle));
   const [customizerOpen, setCustomizerOpen] = useState(true);
 
   const [items, setItems] = useState<LineItem[]>(() =>
-    editingDraft?.line_items?.length
-      ? editingDraft.line_items.map((li) => ({ ...li }))
+    editingInvoice?.line_items?.length
+      ? editingInvoice.line_items.map((li) => ({ ...li }))
       : [
           {
             id: `li_${Date.now()}_0`,
@@ -123,25 +157,33 @@ export default function Builder({
   );
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
-  const [idem, setIdem] = useState(() => editingDraft?.idempotency_key || uuid());
+  const [idem, setIdem] = useState(() => editingInvoice?.idempotency_key || uuid());
 
-  // Sync form state whenever user switches to editing a specific draft or starts a fresh blank invoice
-  const editingKey = editingDraft?.id ?? "__new__";
+  // Sync form state whenever user switches to editing a draft, updating an existing invoice, or duplicating
+  const editingKey = editingInvoice ? `${editingInvoice.id || "clone"}_${editingInvoice.idempotency_key}` : "__new__";
   useEffect(() => {
-    if (editingDraft) {
-      const c = clients.find((x) => x.id === editingDraft.client_id);
-      setClientId(editingDraft.client_id);
-      setBillingEmail(editingDraft.billing_email ?? c?.email ?? "");
-      setBillingPhone(editingDraft.billing_phone ?? c?.phone ?? "");
-      setBillingAddress(editingDraft.billing_address ?? c?.address ?? "");
-      setCurrency(editingDraft.currency);
-      setTaxRate(editingDraft.tax_rate);
-      setDiscount(editingDraft.discount);
-      setDueDays(editingDraft.due_days);
-      setContext(editingDraft.project_context);
+    if (editingInvoice) {
+      const c = clients.find((x) => x.id === editingInvoice.client_id);
+      const nextIssue = editingInvoice.created_at ? toDateInputValue(editingInvoice.created_at) : toDateInputValue(new Date());
+      const rawDue = editingInvoice.due_date
+        ? toDateInputValue(editingInvoice.due_date)
+        : addDaysToDateInput(nextIssue, editingInvoice.due_days ?? 7);
+      const nextDue = rawDue < nextIssue ? nextIssue : rawDue;
+      setClientId(editingInvoice.client_id);
+      setBillingEmail(editingInvoice.billing_email ?? c?.email ?? "");
+      setBillingPhone(editingInvoice.billing_phone ?? c?.phone ?? "");
+      setBillingAddress(editingInvoice.billing_address ?? c?.address ?? "");
+      setCurrency(editingInvoice.currency);
+      setTaxRate(editingInvoice.tax_rate);
+      setDiscount(editingInvoice.discount);
+      setIssueDateStr(nextIssue);
+      setDueDateStr(nextDue);
+      setTermMode(inferTermMode(diffDaysBetweenDateInputs(nextIssue, nextDue)));
+      setInvoiceStatus(editingInvoice.status !== "draft" ? editingInvoice.status : "sent");
+      setContext(editingInvoice.project_context);
       setItems(
-        editingDraft.line_items.length
-          ? editingDraft.line_items.map((li) => ({ ...li }))
+        editingInvoice.line_items.length
+          ? editingInvoice.line_items.map((li) => ({ ...li }))
           : [
               {
                 id: `li_${Date.now()}_0`,
@@ -152,18 +194,46 @@ export default function Builder({
               },
             ],
       );
-      setStyle(normalizeInvoiceStyle(editingDraft.style ?? defaultStyle));
-      setIdem(editingDraft.idempotency_key || uuid());
+      setStyle(normalizeInvoiceStyle(editingInvoice.style ?? defaultStyle));
+      setIdem(editingInvoice.idempotency_key || uuid());
       setPhase("idle");
       setError("");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingKey]);
 
+  const dueDays = useMemo(() => diffDaysBetweenDateInputs(issueDateStr, dueDateStr), [issueDateStr, dueDateStr]);
+  const issueIso = useMemo(() => dateInputToIso(issueDateStr), [issueDateStr]);
+  const dueIso = useMemo(() => dateInputToIso(dueDateStr), [dueDateStr]);
+
   const nextFinalId = nextInvoiceId(invoices);
-  const displayId = editingDraft ? editingDraft.id : nextFinalId;
+  const displayId = isUpdatingExisting || isEditingDraft ? editingInvoice!.id : nextFinalId;
   const totals = useMemo(() => totalsOf({ line_items: items, discount, tax_rate: taxRate }), [items, discount, taxRate]);
-  const dueDate = useMemo(() => new Date(Date.now() + dueDays * 86_400_000), [dueDays]);
+
+  const handleIssueDateChange = (nextIssue: string) => {
+    if (!nextIssue) return;
+    setIssueDateStr(nextIssue);
+    if (termMode !== "custom") {
+      setDueDateStr(addDaysToDateInput(nextIssue, Number(termMode)));
+    } else if (dueDateStr < nextIssue) {
+      setDueDateStr(nextIssue);
+    }
+  };
+
+  const handleTermModeChange = (nextMode: TermMode) => {
+    setTermMode(nextMode);
+    if (nextMode !== "custom") {
+      setDueDateStr(addDaysToDateInput(issueDateStr, Number(nextMode)));
+    }
+  };
+
+  const handleDueDateChange = (nextDue: string) => {
+    if (!nextDue) return;
+    const safeDue = nextDue < issueDateStr ? issueDateStr : nextDue;
+    setDueDateStr(safeDue);
+    const diff = diffDaysBetweenDateInputs(issueDateStr, safeDue);
+    setTermMode(inferTermMode(diff));
+  };
 
   const resetToBlank = () => {
     const first = clients[0];
@@ -172,10 +242,14 @@ export default function Builder({
     setBillingEmail(first?.email ?? "");
     setBillingPhone(first?.phone ?? "");
     setBillingAddress(first?.address ?? "");
-    setCurrency(first?.currency ?? "USD");
+    setCurrency(first?.currency ?? "INR");
     setTaxRate(first?.tax_rate ?? 0);
     setDiscount(0);
-    setDueDays(7);
+    const todayStr = toDateInputValue(new Date());
+    setIssueDateStr(todayStr);
+    setTermMode("7");
+    setDueDateStr(addDaysToDateInput(todayStr, 7));
+    setInvoiceStatus("sent");
     setContext("");
     setStyle(normalizeInvoiceStyle(defaultStyle));
     setItems([
@@ -222,24 +296,41 @@ export default function Builder({
   const valid = Boolean(client) && items.some((i) => i.description.trim() && i.quantity > 0);
   const canSaveDraft = Boolean(client);
 
-  const buildInvoiceSnapshot = (status: "draft" | "sent"): Invoice => {
+  const buildInvoiceSnapshot = (statusOverride?: Status): Invoice => {
     const cleanItems = items.filter((i) => i.description.trim()).map((i) => ({ ...i }));
+    const nextStatus = statusOverride ?? (isUpdatingExisting ? invoiceStatus : "sent");
+    const paidAt =
+      nextStatus === "paid"
+        ? editingInvoice?.paid_at || new Date().toISOString()
+        : undefined;
+    const turnaroundDays =
+      nextStatus === "paid"
+        ? Math.max(1, editingInvoice?.turnaround_days || diffDaysBetweenDateInputs(issueDateStr, toDateInputValue(new Date())))
+        : 0;
     return {
-      id: status === "draft" ? (editingDraft?.id ?? nextDraftId(invoices)) : nextFinalId,
+      id:
+        nextStatus === "draft"
+          ? isEditingDraft
+            ? editingInvoice!.id
+            : nextDraftId(invoices)
+          : isUpdatingExisting
+            ? editingInvoice!.id
+            : nextFinalId,
       client_id: client?.id ?? "",
       project_context: context.trim() || "Untitled edit",
       currency,
       tax_rate: taxRate,
       discount,
       due_days: dueDays,
-      created_at: status === "draft" && editingDraft ? editingDraft.created_at : new Date().toISOString(),
-      due_date: dueDate.toISOString(),
-      status,
+      created_at: issueIso,
+      due_date: dueIso,
+      paid_at: paidAt,
+      status: nextStatus,
       line_items:
         cleanItems.length > 0
           ? cleanItems
           : [{ id: `li_${Date.now()}_draft`, description: "Work in progress", quantity: 1, unit_price: 0 }],
-      turnaround_days: 0,
+      turnaround_days: turnaroundDays,
       idempotency_key: idem,
       billing_email: billingEmail.trim() || client?.email || "—",
       billing_phone: billingPhone.trim() || client?.phone || "—",
@@ -251,23 +342,50 @@ export default function Builder({
   const handleSaveAsDraft = () => {
     if (!canSaveDraft) return;
     const snapshot = buildInvoiceSnapshot("draft");
-    onSaveDraft(snapshot, Boolean(editingDraft));
+    onSaveDraft(snapshot, isEditingDraft);
     onSelectDraft(snapshot);
   };
 
+  async function saveExistingUpdate(notifyWebhook: boolean) {
+    if (!client || !valid || !isUpdatingExisting || phase === "sending" || phase === "sent") return;
+    setPhase("sending");
+    setError("");
+    try {
+      const updated = buildInvoiceSnapshot(invoiceStatus);
+      await onUpdateInvoice(updated, notifyWebhook);
+      setPhase("sent");
+      window.setTimeout(() => {
+        resetToBlank();
+        onCancel();
+      }, 1200);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not update invoice.";
+      setPhase("error");
+      setError(msg);
+      window.setTimeout(() => setPhase("idle"), 2600);
+    }
+  }
+
   async function submit() {
+    if (isUpdatingExisting) {
+      await saveExistingUpdate(false);
+      return;
+    }
     if (!client || !valid || phase === "sending" || phase === "sent") return;
     setPhase("sending");
     setError("");
     try {
       const payload = buildPayload({
         idempotency_key: idem,
+        invoice_number: nextFinalId,
         client,
         line_items: items.filter((i) => i.description.trim()),
         currency,
         tax_rate: taxRate,
         discount,
         due_days: dueDays,
+        issue_date: issueDateStr,
+        due_date: dueDateStr,
         project_context: context,
         billing_email: billingEmail,
         billing_phone: billingPhone,
@@ -282,7 +400,7 @@ export default function Builder({
         return;
       }
       const invoice = buildInvoiceSnapshot("sent");
-      const convertedFromDraftId = editingDraft?.id;
+      const convertedFromDraftId = isEditingDraft ? editingInvoice?.id : undefined;
       setPhase("sent");
       onResult({ ok: true, message: res.message, detail: res.detail, invoice, convertedFromDraftId });
       setIdem(uuid());
@@ -313,16 +431,26 @@ export default function Builder({
       >
         <header className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <Micro>{editingDraft ? "Editing saved draft" : "Invoice builder"}</Micro>
+            <Micro>
+              {isUpdatingExisting
+                ? "Updating finalized invoice"
+                : isEditingDraft
+                  ? "Editing saved draft"
+                  : "Invoice builder"}
+            </Micro>
             <h2 className="mt-1.5 text-[clamp(1.5rem,3vw,2.1rem)] font-extrabold leading-none tracking-[-0.035em]">
-              {editingDraft ? "Edit Draft Invoice" : "New Invoice"}
+              {isUpdatingExisting
+                ? "Update Invoice"
+                : isEditingDraft
+                  ? "Edit Draft Invoice"
+                  : "New Invoice"}
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-md border border-hair bg-white px-2.5 py-1.5 font-mono text-[11.5px] font-bold">
               {displayId}
             </span>
-            {editingDraft && (
+            {(isEditingDraft || isUpdatingExisting) && (
               <button
                 type="button"
                 onClick={resetToBlank}
@@ -336,13 +464,13 @@ export default function Builder({
               onClick={onCancel}
               className="rounded-md border border-hair bg-white px-3 py-1.5 text-[12px] font-bold text-mute transition hover:text-ink"
             >
-              Discard
+              {isUpdatingExisting ? "Back to Ledger" : "Discard"}
             </button>
           </div>
         </header>
 
         {/* Saved drafts quick switcher */}
-        {savedDrafts.length > 0 && (
+        {savedDrafts.length > 0 && !isUpdatingExisting && (
           <section className="rounded-xl border border-hair bg-white p-3.5 sm:p-4 shadow-sheet">
             <div className="flex items-center justify-between gap-2">
               <Micro>Saved Drafts ({savedDrafts.length})</Micro>
@@ -351,7 +479,7 @@ export default function Builder({
             <div className="mt-2.5 flex flex-wrap gap-2">
               {savedDrafts.map((d) => {
                 const dc = clients.find((c) => c.id === d.client_id);
-                const active = editingDraft?.id === d.id;
+                const active = editingInvoice?.id === d.id;
                 return (
                   <div
                     key={d.id}
@@ -522,7 +650,7 @@ export default function Builder({
                                   tax_rate: draft.tax_rate,
                                 });
                                 pickClient(created);
-                                setDraft({ name: "", email: "", phone: "", address: "", company: "", currency: "USD", tax_rate: 0 });
+                                setDraft({ name: "", email: "", phone: "", address: "", company: "", currency: "INR", tax_rate: 0 });
                                 setAdding(false);
                               }}
                               className="rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white sm:col-span-2"
@@ -707,8 +835,8 @@ export default function Builder({
 
         {/* settings */}
         <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
-          <Micro>03 · Invoice settings</Micro>
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+          <Micro>03 · Invoice settings &amp; customized dates</Micro>
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3">
             <label className="block">
               <Label>Currency</Label>
               <select className={inputCls} value={currency} onChange={(e) => setCurrency(e.target.value as Currency)}>
@@ -726,16 +854,62 @@ export default function Builder({
               <input className={`${inputCls} font-mono tabular`} type="number" min={0} value={discount} onChange={(e) => setDiscount(Number(e.target.value))} />
             </label>
             <label className="block">
+              <Label>Issue Date</Label>
+              <input
+                type="date"
+                aria-label="Issue Date"
+                className={`${inputCls} font-mono`}
+                value={issueDateStr}
+                onChange={(e) => handleIssueDateChange(e.target.value)}
+              />
+            </label>
+            <label className="block">
               <Label>Due terms</Label>
-              <select className={inputCls} value={dueDays} onChange={(e) => setDueDays(Number(e.target.value))}>
+              <select
+                aria-label="Due terms"
+                className={inputCls}
+                value={termMode}
+                onChange={(e) => handleTermModeChange(e.target.value as TermMode)}
+              >
                 {DUE_TERMS.map((t) => (
-                  <option key={t.days} value={t.days}>
+                  <option key={t.days} value={String(t.days)}>
                     {t.label}
                   </option>
                 ))}
+                <option value="custom">Custom Date ({dueDays}d)</option>
               </select>
             </label>
+            <label className="block">
+              <Label hint={`${dueDays}d`}>Custom Due Date</Label>
+              <input
+                type="date"
+                aria-label="Custom Due Date"
+                min={issueDateStr}
+                className={`${inputCls} font-mono`}
+                value={dueDateStr}
+                onChange={(e) => handleDueDateChange(e.target.value)}
+              />
+            </label>
           </div>
+
+          {isUpdatingExisting && (
+            <div className="mt-4">
+              <label className="block sm:max-w-xs">
+                <Label>Invoice status</Label>
+                <select
+                  aria-label="Invoice status"
+                  className={inputCls}
+                  value={invoiceStatus}
+                  onChange={(e) => setInvoiceStatus(e.target.value as Status)}
+                >
+                  <option value="sent">Sent</option>
+                  <option value="pending">Pending Approval</option>
+                  <option value="overdue">Overdue</option>
+                  <option value="paid">Paid</option>
+                </select>
+              </label>
+            </div>
+          )}
 
           <label className="mt-4 block">
             <Label>Project context</Label>
@@ -830,49 +1004,72 @@ export default function Builder({
                   </>
                 )}
                 <span className="relative flex items-center justify-center gap-2">
-                  {phase === "sending" ? (
-                    <>Sending invoice…</>
-                  ) : phase === "sent" ? (
-                    <motion.span
-                      initial={{ scale: 0.6 }}
-                      animate={{ scale: [1, 1.16, 1] }}
-                      transition={{ duration: 0.5 }}
-                      className="flex items-center gap-2"
-                    >
-                      <Check size={18} /> {editingDraft ? "Converted & Sent!" : "Sent!"}
-                    </motion.span>
-                  ) : phase === "error" ? (
-                    <>Failed — retry</>
-                  ) : editingDraft ? (
-                    <>
-                      <Send size={17} /> Convert to Final Invoice ({nextFinalId})
-                    </>
-                  ) : (
-                    <>
-                      <Send size={17} /> Generate &amp; Send Invoice
-                    </>
-                  )}
+                    {phase === "sending" ? (
+                      <>
+                        {isUpdatingExisting ? "Updating invoice…" : "Sending invoice…"}
+                      </>
+                    ) : phase === "sent" ? (
+                      <motion.span
+                        initial={{ scale: 0.6 }}
+                        animate={{ scale: [1, 1.16, 1] }}
+                        transition={{ duration: 0.5 }}
+                        className="flex items-center gap-2"
+                      >
+                        <Check size={18} />{" "}
+                        {isUpdatingExisting
+                          ? "Invoice Updated!"
+                          : isEditingDraft
+                            ? "Converted & Sent!"
+                            : "Sent!"}
+                      </motion.span>
+                    ) : phase === "error" ? (
+                      <>Failed — retry</>
+                    ) : isUpdatingExisting ? (
+                      <>
+                        <Save size={17} /> Save Invoice Updates ({displayId})
+                      </>
+                    ) : isEditingDraft ? (
+                      <>
+                        <Send size={17} /> Convert to Final Invoice ({nextFinalId})
+                      </>
+                    ) : (
+                      <>
+                        <Send size={17} /> Generate &amp; Send Invoice
+                      </>
+                    )}
                 </span>
               </button>
               {phase === "sent" && <Confetti />}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={!canSaveDraft || phase === "sending"}
-                onClick={handleSaveAsDraft}
-                className="flex h-11 flex-1 items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 text-[13px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
-              >
-                <Save size={15} />
-                {editingDraft ? "Update Draft" : "Save as Draft"}
-              </button>
+              {isUpdatingExisting ? (
+                <button
+                  type="button"
+                  disabled={!valid || phase === "sending" || phase === "sent"}
+                  onClick={() => void saveExistingUpdate(true)}
+                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 text-[13px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
+                >
+                  <Send size={15} />
+                  Update &amp; Sync Webhook
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canSaveDraft || phase === "sending"}
+                  onClick={handleSaveAsDraft}
+                  className="flex h-11 flex-1 items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 text-[13px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
+                >
+                  <Save size={15} />
+                  {isEditingDraft ? "Update Draft" : "Save as Draft"}
+                </button>
+              )}
 
-              {editingDraft && (
+              {isEditingDraft && editingInvoice && (
                 <button
                   type="button"
                   onClick={() => {
-                    onDeleteDraft(editingDraft.id);
+                    onDeleteDraft(editingInvoice.id);
                     resetToBlank();
                   }}
                   className="flex h-11 items-center justify-center gap-1.5 rounded-lg border border-hair bg-white px-3.5 text-[13px] font-bold text-mute transition hover:border-overdue hover:text-overdue"
@@ -935,7 +1132,7 @@ export default function Builder({
                   </p>
                 </div>
                 <div className="text-right">
-                  <p className="micro text-mute">{editingDraft ? "Draft" : "Invoice"}</p>
+                  <p className="micro text-mute">{isEditingDraft ? "Draft" : "Invoice"}</p>
                   <p className="font-mono text-[15px] font-bold tracking-tight" style={{ color: style.accentColor }}>
                     {displayId}
                   </p>
@@ -963,11 +1160,11 @@ export default function Builder({
                 <div className="flex justify-between border-t border-hair pt-2.5 sm:block sm:border-t-0 sm:pt-0 sm:text-right">
                   <div>
                     <p className="micro text-mute">Issued</p>
-                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(new Date().toISOString())}</p>
+                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(issueIso)}</p>
                   </div>
                   <div className="text-right">
                     <p className="micro sm:mt-2 text-mute">Due</p>
-                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(dueDate.toISOString())}</p>
+                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(dueIso)}</p>
                   </div>
                 </div>
               </div>
@@ -1011,7 +1208,7 @@ export default function Builder({
                 <div>
                   <p className="micro text-mute">Total due</p>
                   <p className="mt-1 font-mono text-[11px] text-mute">
-                    {dueDays === 0 ? "Due on receipt" : `Net ${dueDays}`} · {currency}
+                    {dueDays === 0 ? "Due on receipt" : termMode === "custom" ? `Custom (${dueDays}d)` : `Net ${dueDays}`} · {currency}
                   </p>
                 </div>
                 <p
@@ -1037,7 +1234,7 @@ export default function Builder({
                 <button
                   type="button"
                   disabled={!valid}
-                  onClick={() => onDownloadDraftPdf(buildInvoiceSnapshot(editingDraft ? "draft" : "sent"))}
+                  onClick={() => onDownloadDraftPdf(buildInvoiceSnapshot(isEditingDraft ? "draft" : invoiceStatus))}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 py-2.5 text-[12.5px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
                 >
                   <FileDown size={15} /> Download Invoice PDF

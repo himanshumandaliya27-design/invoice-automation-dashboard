@@ -1,18 +1,25 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Download, Eye, FileDown, FilePenLine, Plus, RefreshCw, Search, Send, Trash2 } from "lucide-react";
+import { Calendar, Check, Download, Eye, FileDown, FilePenLine, Plus, RefreshCw, Search, Send, Trash2, X } from "lucide-react";
 import {
+  addDaysToDateInput,
   buildActivity,
+  convertCurrency,
+  currencySymbol,
   dueLabel,
   fmtDate,
+  isDateInRange,
   itemsSummary,
   money,
   timecode,
+  toDateInputValue,
   totalsOf,
   type Client,
+  type Currency,
   type Invoice,
   type Status,
 } from "../lib/data";
+import { usePersistent } from "../lib/store";
 import {
   ClapperSticker,
   Counter,
@@ -29,8 +36,9 @@ import bannerImg from "../assets/desk-banner.jpg";
 import frame01 from "../assets/frame-01.jpg";
 import frame02 from "../assets/frame-02.jpg";
 
-const FX: Record<string, number> = { USD: 1, EUR: 1.08, GBP: 1.27, INR: 0.012 };
-const usd = (n: number, c: string) => n * (FX[c] ?? 1);
+const DISPLAY_CURRENCIES: Currency[] = ["INR", "USD", "EUR", "GBP"];
+
+type DatePreset = "all" | "this_month" | "last_30" | "custom";
 
 const FILTERS: { key: "all" | Status; label: string }[] = [
   { key: "all", label: "All" },
@@ -53,7 +61,7 @@ interface Props {
   onDownloadPdf: (inv: Invoice) => void;
   onExportClientsCsv: () => void;
   onResend: (inv: Invoice) => void;
-  onEditDraft: (inv: Invoice) => void;
+  onEditInvoice: (inv: Invoice) => void;
   onConvertDraft: (inv: Invoice) => void;
   onDeleteDraft: (id: string) => void;
 }
@@ -70,14 +78,36 @@ export default function Ledger({
   onDownloadPdf,
   onExportClientsCsv,
   onResend,
-  onEditDraft,
+  onEditInvoice,
   onConvertDraft,
   onDeleteDraft,
 }: Props) {
   const [filter, setFilter] = useState<"all" | Status>("all");
   const [query, setQuery] = useState("");
+  const [displayCurrency, setDisplayCurrency] = usePersistent<Currency>("cutroom.displayCurrency", "INR");
+  const [datePreset, setDatePreset] = useState<DatePreset>("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
 
   const clientOf = (id: string) => clients.find((c) => c.id === id);
+  const convert = (amount: number, from: Currency) => convertCurrency(amount, from, displayCurrency);
+  const sym = currencySymbol(displayCurrency);
+  const fmtLocale = displayCurrency === "INR" ? "en-IN" : "en-US";
+
+  const applyDatePreset = (preset: DatePreset) => {
+    setDatePreset(preset);
+    const todayStr = toDateInputValue(new Date());
+    if (preset === "all") {
+      setDateFrom("");
+      setDateTo("");
+    } else if (preset === "this_month") {
+      setDateFrom(`${todayStr.slice(0, 7)}-01`);
+      setDateTo(todayStr);
+    } else if (preset === "last_30") {
+      setDateFrom(addDaysToDateInput(todayStr, -30));
+      setDateTo(todayStr);
+    }
+  };
 
   const kpi = useMemo(() => {
     const finalized = invoices.filter((i) => i.status !== "draft");
@@ -96,23 +126,24 @@ export default function Ledger({
     const settled = finalized.filter((i) => i.status === "paid" && i.turnaround_days > 0);
     const avg = settled.length ? settled.reduce((s, i) => s + i.turnaround_days, 0) / settled.length : 0;
     return {
-      revenue: paid.reduce((s, i) => s + usd(totalsOf(i).total, i.currency), 0),
+      revenue: paid.reduce((s, i) => s + convertCurrency(totalsOf(i).total, i.currency, displayCurrency), 0),
       revenueCount: paid.length,
       fallback,
-      pending: open.reduce((s, i) => s + usd(totalsOf(i).total, i.currency), 0),
+      pending: open.reduce((s, i) => s + convertCurrency(totalsOf(i).total, i.currency, displayCurrency), 0),
       pendingCount: open.length,
-      overdue: late.reduce((s, i) => s + usd(totalsOf(i).total, i.currency), 0),
+      overdue: late.reduce((s, i) => s + convertCurrency(totalsOf(i).total, i.currency, displayCurrency), 0),
       overdueCount: late.length,
       sentCount: finalized.length,
       draftCount: drafts.length,
       avg,
     };
-  }, [invoices]);
+  }, [invoices, displayCurrency]);
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
     return invoices
       .filter((i) => (filter === "all" ? true : i.status === filter))
+      .filter((i) => (!dateFrom && !dateTo ? true : isDateInRange(i.created_at, dateFrom, dateTo)))
       .filter((i) => {
         if (!q) return true;
         const c = clientOf(i.client_id);
@@ -120,16 +151,17 @@ export default function Ledger({
       })
       .sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [invoices, filter, query, clients]);
+  }, [invoices, filter, query, clients, dateFrom, dateTo]);
 
   const activity = useMemo(() => buildActivity(invoices, clients), [invoices, clients]);
   const topClients = useMemo(() => {
     const map = new Map<string, number>();
     invoices
       .filter((i) => i.status !== "draft")
-      .forEach((i) => map.set(i.client_id, (map.get(i.client_id) ?? 0) + usd(totalsOf(i).total, i.currency)));
+      .forEach((i) => map.set(i.client_id, (map.get(i.client_id) ?? 0) + convert(totalsOf(i).total, i.currency)));
     return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
-  }, [invoices]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invoices, displayCurrency]);
   const topMax = topClients.length ? topClients[0][1] : 1;
 
   const today = new Date();
@@ -204,7 +236,22 @@ export default function Ledger({
             className="w-full rounded-full border border-hair bg-white py-2.5 pl-9 pr-4 text-sm placeholder:text-mute/80 transition focus:border-ink focus:outline-none focus:ring-2 focus:ring-ink/10"
           />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center rounded-full border border-hair bg-white px-2.5 py-1.5" title="Dashboard summary currency">
+            <span className="mr-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-mute">Currency</span>
+            <select
+              aria-label="Dashboard display currency"
+              value={displayCurrency}
+              onChange={(e) => setDisplayCurrency(e.target.value as Currency)}
+              className="bg-transparent font-mono text-[12px] font-bold text-ink focus:outline-none"
+            >
+              {DISPLAY_CURRENCIES.map((cur) => (
+                <option key={cur} value={cur}>
+                  {cur} ({currencySymbol(cur)})
+                </option>
+              ))}
+            </select>
+          </div>
           <button
             onClick={onNew}
             className="group inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-ink px-4 py-2.5 text-sm font-bold text-white transition hover:bg-black active:scale-[0.98] sm:flex-initial sm:px-5"
@@ -224,16 +271,16 @@ export default function Ledger({
 
       {/* -------------------------------------------------------- KPI strip */}
       <section className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-hair bg-hair shadow-sheet lg:grid-cols-4">
-        <KpiCell index="01" label="Total Revenue" hint={kpi.fallback ? "30d · USD" : "month · USD"}>
+        <KpiCell index="01" label="Total Revenue" hint={kpi.fallback ? `30d · ${displayCurrency}` : `month · ${displayCurrency}`}>
           <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular">
-            $<Counter value={kpi.revenue} format={(n) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
+            {sym}<Counter value={kpi.revenue} format={(n) => n.toLocaleString(fmtLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
           </span>
           <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">{kpi.revenueCount} invoices cleared</p>
         </KpiCell>
 
-        <KpiCell index="02" label="Pending" hint="open balance">
+        <KpiCell index="02" label="Pending" hint={`open · ${displayCurrency}`}>
           <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular text-sent">
-            $<Counter value={kpi.pending} format={(n) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
+            {sym}<Counter value={kpi.pending} format={(n) => n.toLocaleString(fmtLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
           </span>
           <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">{kpi.pendingCount} awaiting payment</p>
         </KpiCell>
@@ -241,11 +288,11 @@ export default function Ledger({
         <KpiCell
           index="03"
           label="Overdue"
-          hint="past due"
+          hint={`past due · ${displayCurrency}`}
           flag={kpi.overdue > 0 ? <span className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-overdue opacity-70" /><span className="relative inline-flex h-2 w-2 rounded-full bg-overdue" /></span> : null}
         >
           <span className="font-mono text-[clamp(1.25rem,2.4vw,2rem)] font-bold tracking-[-0.03em] tabular text-overdue">
-            $<Counter value={kpi.overdue} format={(n) => n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
+            {sym}<Counter value={kpi.overdue} format={(n) => n.toLocaleString(fmtLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} />
           </span>
           <p className="mt-1 text-[11.5px] sm:text-[12px] text-mute">
             {kpi.overdueCount > 0 ? `${kpi.overdueCount} invoices past due` : "nothing past due"}
@@ -301,6 +348,78 @@ export default function Ledger({
             </div>
           </div>
 
+          {/* --------------------------------------- Customized Date Filter Bar */}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-hair bg-paper/45 px-4 py-2.5 sm:px-5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-mute">
+                <Calendar size={12} /> Date Range
+              </span>
+              {(
+                [
+                  { key: "all", label: "All Dates" },
+                  { key: "this_month", label: "This Month" },
+                  { key: "last_30", label: "Last 30d" },
+                  { key: "custom", label: "Custom" },
+                ] as { key: DatePreset; label: string }[]
+              ).map((p) => {
+                const active = datePreset === p.key;
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    onClick={() => applyDatePreset(p.key)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-bold transition ${
+                      active ? "bg-ink text-white" : "bg-white text-mute border border-hair hover:text-ink"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-mute">
+                <span>From</span>
+                <input
+                  type="date"
+                  aria-label="Filter from date"
+                  value={dateFrom}
+                  max={dateTo || undefined}
+                  onChange={(e) => {
+                    setDatePreset("custom");
+                    setDateFrom(e.target.value);
+                  }}
+                  className="rounded-md border border-hair bg-white px-2 py-1 font-mono text-[11.5px] text-ink focus:border-ink focus:outline-none"
+                />
+              </label>
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-mute">
+                <span>To</span>
+                <input
+                  type="date"
+                  aria-label="Filter to date"
+                  value={dateTo}
+                  min={dateFrom || undefined}
+                  onChange={(e) => {
+                    setDatePreset("custom");
+                    setDateTo(e.target.value);
+                  }}
+                  className="rounded-md border border-hair bg-white px-2 py-1 font-mono text-[11.5px] text-ink focus:border-ink focus:outline-none"
+                />
+              </label>
+              {(dateFrom || dateTo) && (
+                <button
+                  type="button"
+                  onClick={() => applyDatePreset("all")}
+                  aria-label="Clear custom date range"
+                  className="inline-flex items-center gap-1 rounded-md border border-hair bg-white px-2 py-1 text-[11px] font-bold text-mute transition hover:border-ink hover:text-ink"
+                >
+                  <X size={11} /> Clear
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* --------------------------------------- Mobile Card List (< md) */}
           <div className="mt-3 divide-y divide-hair border-t border-hair md:hidden">
             {rows.map((inv) => {
@@ -347,7 +466,7 @@ export default function Ledger({
                       <>
                         <button
                           type="button"
-                          onClick={() => onEditDraft(inv)}
+                          onClick={() => onEditInvoice(inv)}
                           className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
                         >
                           <FilePenLine size={13} /> Edit
@@ -378,6 +497,14 @@ export default function Ledger({
                       <>
                         <button
                           type="button"
+                          disabled={inv.status === "paid"}
+                          onClick={() => onEditInvoice(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair disabled:opacity-35"
+                        >
+                          <FilePenLine size={13} /> Update
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => onDownloadPdf(inv)}
                           className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
                         >
@@ -397,13 +524,6 @@ export default function Ledger({
                           className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink disabled:opacity-35"
                         >
                           <Check size={13} /> Paid
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onResend(inv)}
-                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
-                        >
-                          <RefreshCw size={13} /> Send
                         </button>
                       </>
                     )}
@@ -489,7 +609,7 @@ export default function Ledger({
                               <>
                                 <IconBtn
                                   title={`Edit draft ${inv.id}`}
-                                  onClick={() => onEditDraft(inv)}
+                                  onClick={() => onEditInvoice(inv)}
                                   icon={<FilePenLine size={15} />}
                                 />
                                 <IconBtn
@@ -510,6 +630,12 @@ export default function Ledger({
                               </>
                             ) : (
                               <>
+                                <IconBtn
+                                  title={inv.status === "paid" ? `Paid invoice ${inv.id} is locked` : `Update invoice ${inv.id}`}
+                                  onClick={() => onEditInvoice(inv)}
+                                  disabled={inv.status === "paid"}
+                                  icon={<FilePenLine size={15} />}
+                                />
                                 <IconBtn
                                   title={`Download PDF ${inv.id}`}
                                   onClick={() => onDownloadPdf(inv)}
@@ -618,7 +744,9 @@ export default function Ledger({
                     <li key={id}>
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="truncate text-[12.5px] font-bold">{c?.company ?? id}</span>
-                        <span className="font-mono text-[11.5px] font-bold tabular">${Math.round(val).toLocaleString()}</span>
+                        <span className="font-mono text-[11.5px] font-bold tabular">
+                          {sym}{Math.round(val).toLocaleString(fmtLocale)}
+                        </span>
                       </div>
                       <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-paper">
                         <motion.div

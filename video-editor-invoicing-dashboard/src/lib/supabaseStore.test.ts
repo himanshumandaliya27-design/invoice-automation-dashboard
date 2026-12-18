@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildInvoiceRowForDb,
+  buildInvoiceUpdateForDb,
   computeDedupeHash,
   isSchemaSetupError,
   mapDbStatusToUi,
@@ -133,4 +134,30 @@ test("statusCandidatesForDb and isStatusCheckViolation support Title Case and lo
     true,
   );
   assert.equal(isStatusCheckViolation({ code: "23505", message: "duplicate key" }), false);
+});
+
+test("mapInvoiceRowToUi honors custom issue_date over created_at and buildInvoiceUpdateForDb omits immutable keys", () => {
+  const ui = mapInvoiceRowToUi({
+    invoice_number: "INV-2026-0010",
+    idempotency_key: "idem-010",
+    client_id: "cli_010",
+    currency: "INR",
+    issue_date: "2026-11-15",
+    due_date: "2026-12-05",
+    created_at: "2026-12-18T10:00:00.000Z",
+    status: "Sent",
+    line_items: [{ description: "Reel", quantity: 2, unit_price: 2500 }],
+  });
+
+  assert.equal(ui.created_at, "2026-11-15T00:00:00.000Z");
+  assert.equal(ui.due_date, "2026-12-05T00:00:00.000Z");
+  assert.equal(ui.due_days, 20);
+
+  const patch = buildInvoiceUpdateForDb("user-1", ui);
+  assert.equal("owner_id" in patch, false);
+  assert.equal("invoice_number" in patch, false);
+  assert.equal("idempotency_key" in patch, false);
+  assert.equal(patch.issue_date, "2026-11-15");
+  assert.equal(patch.due_date, "2026-12-05");
+  assert.equal(patch.grand_total, 5000);
 });

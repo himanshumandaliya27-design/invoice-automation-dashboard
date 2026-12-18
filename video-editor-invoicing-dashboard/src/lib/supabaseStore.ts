@@ -10,6 +10,7 @@ import {
 import { supabase } from "./supabase";
 import {
   buildInvoiceRowForDb,
+  buildInvoiceUpdateForDb,
   clampCurrency,
   isSchemaSetupError,
   isStatusCheckViolation,
@@ -279,16 +280,24 @@ export async function createInvoiceRow(uid: string, invoice: Invoice, client?: C
 
 export async function updateDraftRow(uid: string, draft: Invoice, client?: Client): Promise<void> {
   const id = sanitizeDocId(draft.id, "DRF");
-  const baseRow = buildInvoiceRowForDb(uid, { ...draft, status: "draft" }, client);
-  delete baseRow.owner_id;
-  delete baseRow.invoice_number;
-  delete baseRow.idempotency_key;
+  const patch = buildInvoiceUpdateForDb(uid, { ...draft, status: "draft" }, client);
   await runWithStatusFallback("draft", "Updating draft", async (dbStatus) =>
     supabase
       .from("invoices")
-      .update({ ...baseRow, status: dbStatus })
+      .update({ ...patch, status: dbStatus })
       .eq("invoice_number", id)
       .eq("owner_id", uid),
+  );
+}
+
+export async function updateInvoiceRow(uid: string, invoice: Invoice, client?: Client): Promise<void> {
+  const id = sanitizeDocId(invoice.id, "INV");
+  const patch = buildInvoiceUpdateForDb(uid, invoice, client);
+  await runWithStatusFallback(invoice.status, "Updating invoice", async (dbStatus) =>
+    supabase
+      .from("invoices")
+      .update({ ...patch, status: dbStatus })
+      .eq("invoice_number", id),
   );
 }
 

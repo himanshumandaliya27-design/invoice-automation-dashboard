@@ -17,7 +17,7 @@ interface Props {
   onExportExcel: () => void;
 }
 
-const CURRENCIES: Currency[] = ["USD", "INR", "EUR", "GBP"];
+const CURRENCIES: Currency[] = ["INR", "USD", "EUR", "GBP"];
 
 export default function Clients({
   clients,
@@ -40,10 +40,10 @@ export default function Clients({
     phone: "",
     address: "",
     company: "",
-    currency: "USD" as Currency,
+    currency: "INR" as Currency,
     tax_rate: 0,
   });
-  const [newPreset, setNewPreset] = useState({ name: "", unit_price: 50 });
+  const [newPreset, setNewPreset] = useState({ name: "", unit_price: 500 });
   const [addingPreset, setAddingPreset] = useState(false);
 
   const startEdit = (c: Client) => {
@@ -160,7 +160,7 @@ export default function Clients({
                         currency: draft.currency,
                         tax_rate: draft.tax_rate,
                       });
-                      setDraft({ name: "", email: "", phone: "", address: "", company: "", currency: "USD", tax_rate: 0 });
+                      setDraft({ name: "", email: "", phone: "", address: "", company: "", currency: "INR", tax_rate: 0 });
                       setAddingClient(false);
                     }}
                     className="rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white sm:col-span-2"
@@ -300,7 +300,7 @@ export default function Clients({
         <section className="h-fit overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
           <div className="flex items-center justify-between border-b-2 border-ink px-4 py-3.5 sm:px-5">
             <Micro>Service menu &amp; prices</Micro>
-            <span className="font-mono text-[10px] text-mute">USD base</span>
+            <span className="font-mono text-[10px] text-mute">INR base</span>
           </div>
 
           <ul>
@@ -328,7 +328,7 @@ export default function Clients({
                   <div className="grid gap-2 sm:grid-cols-[1fr_110px]">
                     <input className={inputCls} placeholder="Service name" value={newPreset.name} onChange={(e) => setNewPreset({ ...newPreset, name: e.target.value })} />
                     <div className="flex items-center gap-1 rounded-md border border-hair bg-white px-3">
-                      <span className="font-mono text-[12px] text-mute">$</span>
+                      <span className="font-mono text-[12px] text-mute">₹</span>
                       <input type="number" value={newPreset.unit_price} onChange={(e) => setNewPreset({ ...newPreset, unit_price: Number(e.target.value) })} className="w-full bg-transparent py-2.5 font-mono text-sm font-bold tabular focus:outline-none" />
                     </div>
                   </div>
@@ -337,7 +337,7 @@ export default function Clients({
                       onClick={() => {
                         if (!newPreset.name.trim()) return;
                         onAddPreset({ name: newPreset.name.trim(), unit_price: newPreset.unit_price });
-                        setNewPreset({ name: "", unit_price: 50 });
+                        setNewPreset({ name: "", unit_price: 500 });
                         setAddingPreset(false);
                       }}
                       className="flex-1 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white"
@@ -363,7 +363,7 @@ export default function Clients({
               )}
             </AnimatePresence>
             <p className="mt-3 font-mono text-[10.5px] text-mute">
-              Menu total {money(presets.reduce((s, p) => s + p.unit_price, 0), "USD")}
+              Menu total {money(presets.reduce((s, p) => s + p.unit_price, 0), "INR")}
             </p>
           </div>
         </section>
@@ -409,7 +409,7 @@ function PresetRow({
         className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 py-1.5 text-[13.5px] font-semibold transition hover:border-hair focus:border-ink focus:bg-white focus:outline-none"
       />
       <div className="flex shrink-0 items-center gap-1 rounded-md border border-hair bg-paper/70 px-2 py-1.5">
-        <span className="font-mono text-[11px] text-mute">$</span>
+        <span className="font-mono text-[11px] text-mute">₹</span>
         <input
           type="number"
           value={price}

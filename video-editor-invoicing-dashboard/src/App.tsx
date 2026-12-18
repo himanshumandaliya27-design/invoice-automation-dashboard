@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
+  Copy,
   FileDown,
   FilePenLine,
   FilePlus2,
@@ -21,6 +22,7 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_INVOICE_STYLE,
+  cloneInvoiceAsNewDraftTemplate,
   convertDraftToFinalInvoice,
   fmtDate,
   itemsSummary,
@@ -55,6 +57,7 @@ import {
   subscribeStudioRealtime,
   updateClientRow,
   updateDraftRow,
+  updateInvoiceRow,
   updateInvoiceStyleRow,
   updatePresetRow,
 } from "./lib/supabaseStore";
@@ -101,7 +104,8 @@ export default function App() {
   const [cfg, setCfg] = useWebhookConfig();
 
   const [tab, setTab] = useState<Tab>("ledger");
-  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
+  const [duplicateTemplate, setDuplicateTemplate] = useState<Invoice | null>(null);
   const [highlight, setHighlight] = useState<string | null>(null);
   const [breakdown, setBreakdown] = useState<Invoice | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -140,7 +144,8 @@ export default function App() {
         setInvoices([]);
         setNote("");
         setDefaultStyle(DEFAULT_INVOICE_STYLE);
-        setEditingDraftId(null);
+        setEditingInvoiceId(null);
+        setDuplicateTemplate(null);
         setBreakdown(null);
         setSchemaIssues(null);
       }
@@ -358,17 +363,76 @@ export default function App() {
       .catch((err) => notifyDbError("Could not save draft", err));
   };
 
-  const handleEditDraft = (draft: Invoice) => {
+  const handleEditInvoice = (inv: Invoice) => {
+    if (inv.status === "paid") {
+      notify("err", "Paid invoice is locked", `${inv.id} is already paid and cannot be edited.`);
+      return;
+    }
     setBreakdown(null);
-    setEditingDraftId(draft.id);
+    setDuplicateTemplate(null);
+    setEditingInvoiceId(inv.id);
     setTab("builder");
+  };
+
+  const handleDuplicateInvoice = (inv: Invoice) => {
+    setBreakdown(null);
+    setEditingInvoiceId(null);
+    setDuplicateTemplate(cloneInvoiceAsNewDraftTemplate(inv, uuid()));
+    setTab("builder");
+    notify("ok", `Duplicated ${inv.id}`, "Customize dates or line items and send.");
+  };
+
+  const handleUpdateInvoice = async (updated: Invoice, notifyWebhook: boolean) => {
+    const client = clients.find((c) => c.id === updated.client_id);
+    const waitClient = pendingClientWrites.current.get(updated.client_id) ?? Promise.resolve();
+    try {
+      await waitClient;
+      await updateInvoiceRow(uid, updated, client);
+      if (notifyWebhook && client) {
+        const res = await dispatchInvoice(
+          buildPayload({
+            idempotency_key: `${updated.idempotency_key || updated.id}_upd_${Date.now()}`,
+            invoice_number: updated.id,
+            client,
+            line_items: updated.line_items,
+            currency: updated.currency,
+            tax_rate: updated.tax_rate,
+            discount: updated.discount,
+            due_days: updated.due_days,
+            issue_date: updated.created_at.slice(0, 10),
+            due_date: updated.due_date.slice(0, 10),
+            project_context: updated.project_context,
+            billing_email: updated.billing_email,
+            billing_phone: updated.billing_phone,
+            billing_address: updated.billing_address,
+          }),
+          cfg,
+        );
+        if (!res.ok) {
+          notify("err", `${updated.id} updated in Supabase, webhook failed`, res.detail || res.message);
+        }
+      }
+      await refreshFromSupabase();
+      setEditingInvoiceId(null);
+      setDuplicateTemplate(null);
+      setHighlight(updated.id);
+      notify(
+        "ok",
+        `${updated.id} updated`,
+        notifyWebhook && !cfg.demo ? "Saved to Supabase and synced with n8n webhook." : "Saved changes to Supabase.",
+      );
+      window.setTimeout(() => setHighlight(null), 7000);
+    } catch (err) {
+      notifyDbError(`Could not update ${updated.id}`, err);
+      throw err;
+    }
   };
 
   const handleDeleteDraft = (id: string) => {
     void deleteDraftRow(uid, id)
       .then(() => refreshFromSupabase())
       .then(() => {
-        if (editingDraftId === id) setEditingDraftId(null);
+        if (editingInvoiceId === id) setEditingInvoiceId(null);
         if (breakdown?.id === id) setBreakdown(null);
         notify("ok", `${id} deleted`, "Draft removed from Supabase.");
       })
@@ -381,15 +445,19 @@ export default function App() {
       notify("err", "Client missing", "Select a valid client before converting this draft.");
       return;
     }
+    const finalized = convertDraftToFinalInvoice(draft, invoices);
     const res = await dispatchInvoice(
       buildPayload({
         idempotency_key: draft.idempotency_key || uuid(),
+        invoice_number: finalized.id,
         client,
         line_items: draft.line_items,
         currency: draft.currency,
         tax_rate: draft.tax_rate,
         discount: draft.discount,
-        due_days: draft.due_days,
+        due_days: finalized.due_days,
+        issue_date: finalized.created_at.slice(0, 10),
+        due_date: finalized.due_date.slice(0, 10),
         project_context: draft.project_context,
         billing_email: draft.billing_email,
         billing_phone: draft.billing_phone,
@@ -401,7 +469,6 @@ export default function App() {
       notify("err", res.message, res.detail);
       return;
     }
-    const finalized = convertDraftToFinalInvoice(draft, invoices);
     try {
       if (cfg.demo) {
         await convertDraftToFinalRow(uid, draft.id, finalized, client);
@@ -410,7 +477,7 @@ export default function App() {
         scheduleWebhookSync();
       }
       await refreshFromSupabase();
-      if (editingDraftId === draft.id) setEditingDraftId(null);
+      if (editingInvoiceId === draft.id) setEditingInvoiceId(null);
       if (breakdown?.id === draft.id) setBreakdown(null);
       setHighlight(finalized.id);
       notify(
@@ -445,12 +512,15 @@ export default function App() {
     const res = await dispatchInvoice(
       buildPayload({
         idempotency_key: inv.idempotency_key || uuid(),
+        invoice_number: inv.id,
         client,
         line_items: inv.line_items,
         currency: inv.currency,
         tax_rate: inv.tax_rate,
         discount: inv.discount,
         due_days: inv.due_days,
+        issue_date: inv.created_at.slice(0, 10),
+        due_date: inv.due_date.slice(0, 10),
         project_context: inv.project_context,
         billing_email: inv.billing_email,
         billing_phone: inv.billing_phone,
@@ -490,7 +560,8 @@ export default function App() {
         .then(() => persistOp())
         .then(() => refreshFromSupabase())
         .then(() => {
-          if (r.convertedFromDraftId) setEditingDraftId(null);
+          if (r.convertedFromDraftId) setEditingInvoiceId(null);
+          setDuplicateTemplate(null);
           if (!cfg.demo) {
             scheduleWebhookSync();
           }
@@ -577,12 +648,13 @@ export default function App() {
 
   /* --------------------------------------------------------------- render */
 
-  const editingDraft = editingDraftId
-    ? invoices.find((i) => i.id === editingDraftId && i.status === "draft") ?? null
-    : null;
+  const editingInvoice = editingInvoiceId
+    ? invoices.find((i) => i.id === editingInvoiceId) ?? null
+    : duplicateTemplate;
 
   const openBuilder = () => {
-    setEditingDraftId(null);
+    setEditingInvoiceId(null);
+    setDuplicateTemplate(null);
     setTab("builder");
   };
 
@@ -698,7 +770,7 @@ export default function App() {
                   onDownloadPdf={handleDownloadPdf}
                   onExportClientsCsv={handleExportClientsCsv}
                   onResend={(i) => void resend(i)}
-                  onEditDraft={handleEditDraft}
+                  onEditInvoice={handleEditInvoice}
                   onConvertDraft={(d) => void handleConvertDraft(d)}
                   onDeleteDraft={handleDeleteDraft}
                 />
@@ -710,10 +782,14 @@ export default function App() {
                   invoices={invoices}
                   cfg={cfg}
                   defaultStyle={defaultStyle}
-                  editingDraft={editingDraft}
+                  editingInvoice={editingInvoice}
                   onSaveDefaultStyle={handleSaveDefaultStyle}
-                  onSelectDraft={(d) => setEditingDraftId(d?.id ?? null)}
+                  onSelectDraft={(d) => {
+                    setDuplicateTemplate(null);
+                    setEditingInvoiceId(d?.id ?? null);
+                  }}
                   onSaveDraft={handleSaveDraft}
+                  onUpdateInvoice={handleUpdateInvoice}
                   onDeleteDraft={handleDeleteDraft}
                   onAddClient={addClient}
                   onResult={handleBuilderResult}
@@ -723,7 +799,8 @@ export default function App() {
                     setSettingsOpen(true);
                   }}
                   onCancel={() => {
-                    setEditingDraftId(null);
+                    setEditingInvoiceId(null);
+                    setDuplicateTemplate(null);
                     setTab("ledger");
                   }}
                 />
@@ -821,7 +898,8 @@ export default function App() {
             onSaveDefaultStyle={handleSaveDefaultStyle}
             onDownloadPdf={() => handleDownloadPdf(liveBreakdown)}
             onResend={() => void resend(liveBreakdown)}
-            onEditDraft={() => handleEditDraft(liveBreakdown)}
+            onEditInvoice={() => handleEditInvoice(liveBreakdown)}
+            onDuplicate={() => handleDuplicateInvoice(liveBreakdown)}
             onConvertDraft={() => void handleConvertDraft(liveBreakdown)}
             onDeleteDraft={() => handleDeleteDraft(liveBreakdown.id)}
             onMarkPaid={(id) => {
@@ -1036,7 +1114,8 @@ function Breakdown({
   onSaveDefaultStyle,
   onDownloadPdf,
   onResend,
-  onEditDraft,
+  onEditInvoice,
+  onDuplicate,
   onConvertDraft,
   onDeleteDraft,
   onMarkPaid,
@@ -1048,7 +1127,8 @@ function Breakdown({
   onSaveDefaultStyle: (style: InvoiceStyle) => void;
   onDownloadPdf: () => void;
   onResend: () => void;
-  onEditDraft: () => void;
+  onEditInvoice: () => void;
+  onDuplicate: () => void;
   onConvertDraft: () => void;
   onDeleteDraft: () => void;
   onMarkPaid: (id: string) => void;
@@ -1205,7 +1285,7 @@ function Breakdown({
           </button>
           <button
             type="button"
-            onClick={onEditDraft}
+            onClick={onEditInvoice}
             className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
           >
             <FilePenLine size={15} /> Edit Draft
@@ -1226,7 +1306,7 @@ function Breakdown({
           </button>
         </div>
       ) : (
-        <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={onDownloadPdf}
@@ -1236,16 +1316,31 @@ function Breakdown({
           </button>
           <button
             type="button"
-            onClick={onResend}
-            className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
+            disabled={inv.status === "paid"}
+            onClick={onEditInvoice}
+            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink disabled:opacity-40"
           >
-            Resend webhook
+            <FilePenLine size={15} /> Update
+          </button>
+          <button
+            type="button"
+            onClick={onDuplicate}
+            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
+          >
+            <Copy size={15} /> Duplicate
+          </button>
+          <button
+            type="button"
+            onClick={onResend}
+            className="rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
+          >
+            Resend
           </button>
           <button
             type="button"
             onClick={() => onMarkPaid(inv.id)}
             disabled={inv.status === "paid"}
-            className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-mute transition hover:text-ink disabled:opacity-40"
+            className="rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-mute transition hover:text-ink disabled:opacity-40"
           >
             Mark paid
           </button>
