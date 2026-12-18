@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Client, Currency, LineItem } from "./data";
+import { hasCustomSenderData, normalizeSenderDetails, type Client, type Currency, type LineItem, type SenderDetails } from "./data";
 
 /* --------------------------------------------------- localStorage hooks */
 
@@ -172,6 +172,7 @@ export function useWebhookConfig() {
 export interface InvoicePayload {
   idempotency_key: string;
   invoice_number?: string;
+  sender?: SenderDetails;
   client: {
     client_id: string;
     name: string;
@@ -195,6 +196,7 @@ export interface InvoicePayload {
 export function buildPayload(args: {
   idempotency_key: string;
   invoice_number?: string;
+  sender?: SenderDetails;
   client: Client;
   line_items: LineItem[];
   currency: Currency;
@@ -233,6 +235,9 @@ export function buildPayload(args: {
   };
   if (args.invoice_number) {
     payload.invoice_number = args.invoice_number;
+  }
+  if (args.sender && hasCustomSenderData(args.sender)) {
+    payload.sender = normalizeSenderDetails(args.sender);
   }
   if (args.issue_date) {
     payload.invoice_meta.issue_date = args.issue_date.slice(0, 10);

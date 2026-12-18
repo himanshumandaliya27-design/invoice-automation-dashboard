@@ -190,3 +190,55 @@ test("analyzeSignupResult distinguishes active session, silent existing account,
   assert.equal(analyzeSignupResult({ session: null, user: { identities: [{ id: "id_1" }] } }), "confirmation_sent");
 });
 
+test("buildInvoiceRowForDb and mapInvoiceRowToUi round-trip sender_profile user & bank details", () => {
+  const row = buildInvoiceRowForDb("user-1", {
+    id: "INV-2026-0021",
+    client_id: "cli_001",
+    project_context: "Monthly retainer",
+    currency: "INR",
+    tax_rate: 0,
+    discount: 0,
+    due_days: 5,
+    created_at: "2026-10-31T00:00:00.000Z",
+    due_date: "2026-11-05T00:00:00.000Z",
+    status: "sent",
+    line_items: [{ id: "li_1", description: "Val Reel", quantity: 1, unit_price: 550 }],
+    turnaround_days: 0,
+    idempotency_key: "idem-21",
+    sender: {
+      name: "Ravi Rathod",
+      email: "digiunites09@gmail.com",
+      phone: "+91 9876543210",
+      address: "Surat, Gujarat - 395010, India",
+      invoiceTitle: "Proforma Invoice",
+      accountHolderName: "Ravi Ramjibhai Rathod",
+      accountNumber: "91630100017975",
+      ifscCode: "BARB0DBPUNA",
+      bankName: "Bank of Baroda Branch Punagam Surat",
+    },
+  });
+
+  const savedSender = row.sender_profile as Record<string, string>;
+  assert.equal(savedSender.name, "Ravi Rathod");
+  assert.equal(savedSender.accountNumber, "91630100017975");
+  assert.equal(savedSender.ifscCode, "BARB0DBPUNA");
+
+  const restored = mapInvoiceRowToUi({
+    invoice_number: "INV-2026-0021",
+    idempotency_key: "idem-21",
+    client_id: "cli_001",
+    currency: "INR",
+    status: "Sent",
+    line_items: [{ id: "li_1", description: "Val Reel", quantity: 1, unit_price: 550 }],
+    sender_profile: savedSender,
+  });
+
+  assert.equal(restored.sender?.name, "Ravi Rathod");
+  assert.equal(restored.sender?.email, "digiunites09@gmail.com");
+  assert.equal(restored.sender?.bankName, "Bank of Baroda Branch Punagam Surat");
+
+  const updatePatch = buildInvoiceUpdateForDb("user-1", restored);
+  assert.equal((updatePatch.sender_profile as Record<string, string>).accountHolderName, "Ravi Ramjibhai Rathod");
+});
+
+

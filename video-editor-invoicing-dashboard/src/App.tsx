@@ -9,12 +9,10 @@ import {
   FilePenLine,
   FilePlus2,
   FileText,
+  Landmark,
   LayoutList,
   LogOut,
-  Mail,
-  MapPin,
   Palette,
-  Phone,
   Send,
   Settings2,
   ShieldCheck,
@@ -24,17 +22,18 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_INVOICE_STYLE,
+  DEFAULT_SENDER_DETAILS,
   cloneInvoiceAsNewDraftTemplate,
   convertDraftToFinalInvoice,
-  fmtDate,
-  itemsSummary,
   money,
   normalizeInvoiceStyle,
+  normalizeSenderDetails,
   totalsOf,
   type Client,
   type Invoice,
   type InvoiceStyle,
   type Preset,
+  type SenderDetails,
 } from "./lib/data";
 import {
   downloadClientsCsv,
@@ -60,10 +59,12 @@ import {
   markInvoicePaidRow,
   saveWorkspaceDefaultStyle,
   saveWorkspaceNote,
+  saveWorkspaceSenderProfile,
   subscribeStudioRealtime,
   updateClientRow,
   updateDraftRow,
   updateInvoiceRow,
+  updateInvoiceSenderRow,
   updateInvoiceStyleRow,
   updatePresetRow,
 } from "./lib/supabaseStore";
@@ -82,8 +83,10 @@ import SupabaseSetupCard from "./components/SupabaseSetupCard";
 import Ledger from "./components/Ledger";
 import Builder from "./components/Builder";
 import ClientsTab from "./components/Clients";
-import InvoiceCustomizer, { InvoiceWatermarkLayer, fontClassForStyle } from "./components/InvoiceCustomizer";
-import { Label, Micro, Modal, StatusPill, inputCls } from "./components/ui";
+import InvoiceDocumentPreview from "./components/InvoiceDocumentPreview";
+import SenderDetailsEditor from "./components/SenderDetailsEditor";
+import InvoiceCustomizer from "./components/InvoiceCustomizer";
+import { Label, Modal, StatusPill, inputCls } from "./components/ui";
 
 type Tab = "ledger" | "builder" | "clients";
 
@@ -105,7 +108,9 @@ export default function App() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [note, setNote] = useState("");
   const [defaultStyle, setDefaultStyle] = useState<InvoiceStyle>(DEFAULT_INVOICE_STYLE);
+  const [defaultSender, setDefaultSender] = useState<SenderDetails>(DEFAULT_SENDER_DETAILS);
   const [paidPreviewStyles, setPaidPreviewStyles] = useState<Record<string, InvoiceStyle>>({});
+  const [paidPreviewSenders, setPaidPreviewSenders] = useState<Record<string, SenderDetails>>({});
   const [cfg, setCfg] = useWebhookConfig();
 
   const [tab, setTab] = useState<Tab>("ledger");
@@ -160,6 +165,7 @@ export default function App() {
         setInvoices([]);
         setNote("");
         setDefaultStyle(DEFAULT_INVOICE_STYLE);
+        setDefaultSender(DEFAULT_SENDER_DETAILS);
         setEditingInvoiceId(null);
         setDuplicateTemplate(null);
         setBreakdown(null);
@@ -181,6 +187,7 @@ export default function App() {
     const data = await fetchAllStudioData(activeUser);
     setNote(data.note);
     setDefaultStyle(data.invoiceStyle);
+    setDefaultSender(data.senderProfile);
     setClients(data.clients);
     setPresets(data.presets);
     setInvoices(data.invoices);
@@ -371,10 +378,14 @@ export default function App() {
   const handleDownloadPdf = (inv: Invoice) => {
     const client = clients.find((c) => c.id === inv.client_id);
     const effective =
-      inv.status === "paid" && paidPreviewStyles[inv.id]
-        ? { ...inv, style: paidPreviewStyles[inv.id] }
+      inv.status === "paid"
+        ? {
+            ...inv,
+            style: paidPreviewStyles[inv.id] ?? inv.style,
+            sender: paidPreviewSenders[inv.id] ?? inv.sender,
+          }
         : inv;
-    downloadInvoicePdf(effective, client, defaultStyle);
+    downloadInvoicePdf(effective, client, defaultStyle, defaultSender);
     notify("ok", `${inv.id}.pdf downloaded`, client ? `Billed to ${client.name}` : undefined);
   };
 
@@ -384,6 +395,14 @@ export default function App() {
     void saveWorkspaceDefaultStyle(uid, clean)
       .then(() => notify("ok", "Default invoice style saved", "Applied automatically to new invoices."))
       .catch((err) => notify("err", "Could not save style", formatErr(err)));
+  };
+
+  const handleSaveDefaultSender = (sender: SenderDetails) => {
+    const clean = normalizeSenderDetails(sender);
+    setDefaultSender(clean);
+    void saveWorkspaceSenderProfile(uid, clean)
+      .then(() => notify("ok", "Default user & bank details saved", "Applied automatically to new invoices."))
+      .catch((err) => notify("err", "Could not save user details", formatErr(err)));
   };
 
   const handleUpdateInvoiceStyle = (
@@ -407,6 +426,30 @@ export default function App() {
     setInvoices((prev) => prev.map((i) => (i.id === invoiceId ? { ...i, style: next } : i)));
     void updateInvoiceStyleRow(invoiceId, next).catch((err) =>
       notify("err", "Could not update invoice style", formatErr(err)),
+    );
+  };
+
+  const handleUpdateInvoiceSender = (
+    invoiceId: string,
+    updater: SenderDetails | ((prev: SenderDetails) => SenderDetails),
+  ) => {
+    const currentInv = invoices.find((i) => i.id === invoiceId);
+    if (!currentInv) return;
+    const current = normalizeSenderDetails(
+      (currentInv.status === "paid" ? paidPreviewSenders[invoiceId] : undefined) ??
+        currentInv.sender ??
+        defaultSender,
+    );
+    const next = normalizeSenderDetails(typeof updater === "function" ? updater(current) : updater);
+
+    if (currentInv.status === "paid") {
+      setPaidPreviewSenders((prev) => ({ ...prev, [invoiceId]: next }));
+      return;
+    }
+
+    setInvoices((prev) => prev.map((i) => (i.id === invoiceId ? { ...i, sender: next } : i)));
+    void updateInvoiceSenderRow(invoiceId, next).catch((err) =>
+      notify("err", "Could not update invoice user details", formatErr(err)),
     );
   };
 
@@ -459,6 +502,7 @@ export default function App() {
           buildPayload({
             idempotency_key: `${updated.idempotency_key || updated.id}_upd_${Date.now()}`,
             invoice_number: updated.id,
+            sender: updated.sender ?? defaultSender,
             client,
             line_items: updated.line_items,
             currency: updated.currency,
@@ -572,6 +616,7 @@ export default function App() {
       buildPayload({
         idempotency_key: draft.idempotency_key || uuid(),
         invoice_number: finalized.id,
+        sender: draft.sender ?? defaultSender,
         client,
         line_items: draft.line_items,
         currency: draft.currency,
@@ -635,6 +680,7 @@ export default function App() {
       buildPayload({
         idempotency_key: inv.idempotency_key || uuid(),
         invoice_number: inv.id,
+        sender: inv.sender ?? defaultSender,
         client,
         line_items: inv.line_items,
         currency: inv.currency,
@@ -780,6 +826,9 @@ export default function App() {
     setTab("builder");
   };
 
+  const rawDisplayName = (user.user_metadata?.display_name as string | undefined)?.trim();
+  const studioName = rawDisplayName && rawDisplayName !== "Studio" ? rawDisplayName : "Ravi";
+
   const liveBreakdown = breakdown ? invoices.find((i) => i.id === breakdown.id) ?? breakdown : null;
 
   return (
@@ -853,7 +902,38 @@ export default function App() {
 
       {/* ------------------------------------------------------------ main */}
       <main className="relative z-10 min-h-screen md:pl-[76px]">
-        <div className="mx-auto max-w-[1460px] px-3.5 py-5 pb-28 sm:px-6 md:px-8 md:py-7 md:pb-10">
+        {/* Timecode ruler bar */}
+        <div
+          aria-hidden
+          className="relative hidden h-7 w-full grid-cols-9 border-b border-hair bg-white/95 backdrop-blur-sm sm:grid"
+        >
+          {[
+            "00:00:00:00",
+            "00:01:00:00",
+            "00:02:00:00",
+            "00:03:00:00",
+            "00:04:00:00",
+            "00:05:00:00",
+            "00:06:00:00",
+            "00:07:00:00",
+            "00:08:00:00",
+          ].map((tc, i) => (
+            <div
+              key={tc}
+              className={`flex items-center px-3 font-mono text-[9.5px] tracking-wider text-mute/75 ${
+                i < 8 ? "border-r border-hair/80" : ""
+              }`}
+            >
+              {tc}
+            </div>
+          ))}
+          <div className="pointer-events-none absolute inset-y-0 left-[30.5%] flex flex-col items-center">
+            <span className="h-0 w-0 border-x-[4px] border-t-[5px] border-x-transparent border-t-overdue" />
+            <span className="w-[1.5px] flex-1 bg-overdue" />
+          </div>
+        </div>
+
+        <div className="mx-auto max-w-[1460px] px-3.5 py-5 pb-28 sm:px-6 md:px-8 md:py-6 md:pb-10">
           <AnimatePresence mode="wait">
             <motion.div
               key={tab}
@@ -867,6 +947,7 @@ export default function App() {
                   invoices={invoices}
                   clients={clients}
                   note={note}
+                  studioName={studioName}
                   onSaveNote={handleSaveNote}
                   highlight={highlight}
                   onNew={openBuilder}
@@ -888,8 +969,10 @@ export default function App() {
                   invoices={invoices}
                   cfg={cfg}
                   defaultStyle={defaultStyle}
+                  defaultSender={defaultSender}
                   editingInvoice={editingInvoice}
                   onSaveDefaultStyle={handleSaveDefaultStyle}
+                  onSaveDefaultSender={handleSaveDefaultSender}
                   onSelectDraft={(d) => {
                     setDuplicateTemplate(null);
                     setEditingInvoiceId(d?.id ?? null);
@@ -1012,14 +1095,21 @@ export default function App() {
         {liveBreakdown && (
           <Breakdown
             inv={
-              liveBreakdown.status === "paid" && paidPreviewStyles[liveBreakdown.id]
-                ? { ...liveBreakdown, style: paidPreviewStyles[liveBreakdown.id] }
+              liveBreakdown.status === "paid"
+                ? {
+                    ...liveBreakdown,
+                    style: paidPreviewStyles[liveBreakdown.id] ?? liveBreakdown.style,
+                    sender: paidPreviewSenders[liveBreakdown.id] ?? liveBreakdown.sender,
+                  }
                 : liveBreakdown
             }
             client={clients.find((c) => c.id === liveBreakdown.client_id)}
             defaultStyle={defaultStyle}
+            defaultSender={defaultSender}
             onUpdateStyle={(nextStyle) => handleUpdateInvoiceStyle(liveBreakdown.id, nextStyle)}
+            onUpdateSender={(nextSender) => handleUpdateInvoiceSender(liveBreakdown.id, nextSender)}
             onSaveDefaultStyle={handleSaveDefaultStyle}
+            onSaveDefaultSender={handleSaveDefaultSender}
             onDownloadPdf={() => handleDownloadPdf(liveBreakdown)}
             onResend={() => void resend(liveBreakdown)}
             onEditInvoice={() => handleEditInvoice(liveBreakdown)}
@@ -1330,8 +1420,11 @@ function Breakdown({
   inv,
   client,
   defaultStyle,
+  defaultSender,
   onUpdateStyle,
+  onUpdateSender,
   onSaveDefaultStyle,
+  onSaveDefaultSender,
   onDownloadPdf,
   onResend,
   onEditInvoice,
@@ -1343,8 +1436,11 @@ function Breakdown({
   inv: Invoice;
   client?: Client;
   defaultStyle: InvoiceStyle;
+  defaultSender: SenderDetails;
   onUpdateStyle: (updater: InvoiceStyle | ((prev: InvoiceStyle) => InvoiceStyle)) => void;
+  onUpdateSender: (updater: SenderDetails | ((prev: SenderDetails) => SenderDetails)) => void;
   onSaveDefaultStyle: (style: InvoiceStyle) => void;
+  onSaveDefaultSender: (sender: SenderDetails) => void;
   onDownloadPdf: () => void;
   onResend: () => void;
   onEditInvoice: () => void;
@@ -1354,113 +1450,58 @@ function Breakdown({
   onMarkPaid: (id: string) => void;
 }) {
   const [customizeOpen, setCustomizeOpen] = useState(false);
-  const t = totalsOf(inv);
-  const emailVal = inv.billing_email || client?.email || "—";
-  const phoneVal = inv.billing_phone || client?.phone || "—";
-  const addressVal = inv.billing_address || client?.address || "—";
+  const [senderEditOpen, setSenderEditOpen] = useState(false);
   const style = normalizeInvoiceStyle(inv.style ?? defaultStyle);
+  const sender = normalizeSenderDetails(inv.sender ?? defaultSender);
 
   return (
     <div className="space-y-4">
-      <div
-        className={`relative overflow-hidden rounded-lg border border-hair p-4 ${fontClassForStyle(style.fontStyle)}`}
-        style={{ backgroundColor: style.paperColor }}
-      >
-        <div className="absolute inset-x-0 top-0 h-1.5" style={{ backgroundColor: style.accentColor }} aria-hidden />
-        <InvoiceWatermarkLayer style={style} />
+      <div className="flex items-center justify-between gap-2">
+        <StatusPill status={inv.status} />
+        <span className="font-mono text-[11px] text-mute">{inv.currency}</span>
+      </div>
 
-        <div className="relative z-10 space-y-4 pt-1">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <p className="font-mono text-[11px] font-bold tracking-[0.16em]" style={{ color: style.accentColor }}>
-                {style.brandName}
-              </p>
-              <Micro>Billed to</Micro>
-              <p className="mt-1 text-sm font-bold">{client?.name ?? "—"}</p>
-              <p className="text-[12.5px] text-mute">{client?.company}</p>
-            </div>
-            <div className="text-left sm:text-right">
-              <StatusPill status={inv.status} />
-              <p className="mt-2 font-mono text-[11.5px] text-mute">issued {fmtDate(inv.created_at)}</p>
-              <p className="font-mono text-[11.5px] text-mute">due {fmtDate(inv.due_date)}</p>
-            </div>
+      <InvoiceDocumentPreview
+        invoiceId={inv.id}
+        currency={inv.currency}
+        taxRate={inv.tax_rate}
+        discount={inv.discount}
+        issueDate={inv.created_at}
+        dueDate={inv.due_date}
+        projectContext={inv.project_context}
+        client={client}
+        billingEmail={inv.billing_email}
+        billingPhone={inv.billing_phone}
+        billingAddress={inv.billing_address}
+        items={inv.line_items}
+        style={style}
+        sender={sender}
+      />
+
+      {/* Inline user & bank details customizer */}
+      <div className="rounded-lg border border-hair bg-paper/50 p-3">
+        <button
+          type="button"
+          onClick={() => setSenderEditOpen((v) => !v)}
+          aria-expanded={senderEditOpen}
+          className="flex w-full items-center justify-between gap-2 text-left text-[12.5px] font-bold text-ink"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Landmark size={14} />
+            Customize Your Details &amp; Bank Info
+          </span>
+          <ChevronDown size={15} className={`text-mute transition ${senderEditOpen ? "rotate-180" : ""}`} />
+        </button>
+        {senderEditOpen && (
+          <div className="mt-3 border-t border-hair pt-3">
+            <SenderDetailsEditor
+              sender={sender}
+              onChange={onUpdateSender}
+              onSaveDefault={onSaveDefaultSender}
+              compact
+            />
           </div>
-
-          <div className="grid gap-2 border-t border-hair pt-3 text-[12px]">
-            <div className="flex items-start gap-2">
-              <Mail size={13} className="mt-0.5 shrink-0 text-mute" />
-              <div>
-                <span className="micro text-mute">Email-ID: </span>
-                <span className="break-all font-mono text-ink">{emailVal}</span>
-              </div>
-            </div>
-            <div className="flex items-start gap-2">
-              <Phone size={13} className="mt-0.5 shrink-0 text-mute" />
-              <div>
-                <span className="micro text-mute">Mobile Number: </span>
-                <span className="font-mono text-ink">{phoneVal}</span>
-              </div>
-            </div>
-            <div className="flex items-start gap-2">
-              <MapPin size={13} className="mt-0.5 shrink-0 text-mute" />
-              <div>
-                <span className="micro text-mute">Address: </span>
-                <span className="text-ink">{addressVal}</span>
-              </div>
-            </div>
-          </div>
-
-          {inv.project_context && (
-            <div className="rounded-md bg-paper/80 px-3 py-2.5">
-              <Micro>Project context</Micro>
-              <p className="mt-1 text-[13px] text-ink">{inv.project_context}</p>
-            </div>
-          )}
-
-          <div>
-            <Micro>Line items</Micro>
-            <ul className="mt-2 divide-y divide-hair">
-              {inv.line_items.map((li) => (
-                <li key={li.id} className="flex items-baseline justify-between gap-4 py-2">
-                  <span className="min-w-0 text-[13px]">
-                    <span className="font-mono text-[12px] text-mute">{li.quantity}×</span> {li.description}
-                  </span>
-                  <span className="shrink-0 font-mono text-[13px] font-bold tabular">{money(li.quantity * li.unit_price, inv.currency)}</span>
-                </li>
-              ))}
-            </ul>
-            <p className="mt-1 font-mono text-[10.5px] text-mute">{itemsSummary(inv.line_items)}</p>
-          </div>
-
-          <div className="space-y-1.5 border-t border-hair pt-3 text-[13px]">
-            <div className="flex justify-between">
-              <span className="text-mute">Subtotal</span>
-              <span className="font-mono font-semibold tabular">{money(t.subtotal, inv.currency)}</span>
-            </div>
-            {t.discount > 0 && (
-              <div className="flex justify-between">
-                <span className="text-mute">Discount</span>
-                <span className="font-mono font-semibold tabular">− {money(t.discount, inv.currency)}</span>
-              </div>
-            )}
-            {inv.tax_rate > 0 && (
-              <div className="flex justify-between">
-                <span className="text-mute">Tax {inv.tax_rate}%</span>
-                <span className="font-mono font-semibold tabular">{money(t.tax, inv.currency)}</span>
-              </div>
-            )}
-            <div className="flex items-baseline justify-between border-t-2 pt-2.5" style={{ borderColor: style.accentColor }}>
-              <span className="text-sm font-extrabold">Total</span>
-              <span className="font-mono text-xl font-bold tabular" style={{ color: style.accentColor }}>
-                {money(t.total, inv.currency)}
-              </span>
-            </div>
-          </div>
-
-          {style.footerNote && (
-            <p className="text-center font-mono text-[10.5px] text-mute">{style.footerNote}</p>
-          )}
-        </div>
+        )}
       </div>
 
       {/* Inline appearance customizer before downloading PDF */}

@@ -5,10 +5,8 @@ import {
   ChevronDown,
   FileDown,
   FilePenLine,
-  Mail,
-  MapPin,
+  Landmark,
   Palette,
-  Phone,
   Plus,
   Save,
   Send,
@@ -21,24 +19,26 @@ import {
   addDaysToDateInput,
   dateInputToIso,
   diffDaysBetweenDateInputs,
-  fmtDate,
   money,
   nextDraftId,
   nextInvoiceId,
   normalizeInvoiceStyle,
+  normalizeSenderDetails,
   toDateInputValue,
-  totalsOf,
   type Client,
   type Currency,
   type Invoice,
   type InvoiceStyle,
   type LineItem,
   type Preset,
+  type SenderDetails,
   type Status,
 } from "../lib/data";
 import { buildPayload, dispatchInvoice, uuid, type WebhookConfig } from "../lib/store";
-import { Counter, Label, Micro, inputCls } from "./ui";
-import InvoiceCustomizer, { InvoiceWatermarkLayer, fontClassForStyle } from "./InvoiceCustomizer";
+import { Label, Micro, inputCls } from "./ui";
+import InvoiceDocumentPreview from "./InvoiceDocumentPreview";
+import SenderDetailsEditor from "./SenderDetailsEditor";
+import InvoiceCustomizer from "./InvoiceCustomizer";
 
 type Phase = "idle" | "sending" | "sent" | "error";
 type TermMode = "0" | "7" | "15" | "30" | "custom";
@@ -56,8 +56,10 @@ interface Props {
   invoices: Invoice[];
   cfg: WebhookConfig;
   defaultStyle: InvoiceStyle;
+  defaultSender: SenderDetails;
   editingInvoice: Invoice | null;
   onSaveDefaultStyle: (style: InvoiceStyle) => void;
+  onSaveDefaultSender: (sender: SenderDetails) => void;
   onSelectDraft: (draft: Invoice | null) => void;
   onSaveDraft: (draft: Invoice, isUpdate: boolean) => void;
   onUpdateInvoice: (invoice: Invoice, notifyWebhook: boolean) => Promise<void>;
@@ -78,8 +80,10 @@ export default function Builder({
   invoices,
   cfg,
   defaultStyle,
+  defaultSender,
   editingInvoice,
   onSaveDefaultStyle,
+  onSaveDefaultSender,
   onSelectDraft,
   onSaveDraft,
   onUpdateInvoice,
@@ -142,6 +146,10 @@ export default function Builder({
   );
   const [context, setContext] = useState(editingInvoice?.project_context ?? "");
   const [style, setStyle] = useState<InvoiceStyle>(() => normalizeInvoiceStyle(editingInvoice?.style ?? defaultStyle));
+  const [sender, setSender] = useState<SenderDetails>(() =>
+    normalizeSenderDetails(editingInvoice?.sender ?? defaultSender),
+  );
+  const [senderOpen, setSenderOpen] = useState(() => !(defaultSender.name && defaultSender.accountNumber));
   const [customizerOpen, setCustomizerOpen] = useState(true);
 
   const [items, setItems] = useState<LineItem[]>(() =>
@@ -197,6 +205,7 @@ export default function Builder({
             ],
       );
       setStyle(normalizeInvoiceStyle(editingInvoice.style ?? defaultStyle));
+      setSender(normalizeSenderDetails(editingInvoice.sender ?? defaultSender));
       setIdem(editingInvoice.idempotency_key || uuid());
       setPhase("idle");
       setError("");
@@ -210,7 +219,6 @@ export default function Builder({
 
   const nextFinalId = nextInvoiceId(invoices);
   const displayId = isUpdatingExisting || isEditingDraft ? editingInvoice!.id : nextFinalId;
-  const totals = useMemo(() => totalsOf({ line_items: items, discount, tax_rate: taxRate }), [items, discount, taxRate]);
 
   const handleIssueDateChange = (nextIssue: string) => {
     if (!nextIssue) return;
@@ -254,6 +262,7 @@ export default function Builder({
     setInvoiceStatus("sent");
     setContext("");
     setStyle(normalizeInvoiceStyle(defaultStyle));
+    setSender(normalizeSenderDetails(defaultSender));
     setItems([
       {
         id: `li_${Date.now()}_reset`,
@@ -338,6 +347,7 @@ export default function Builder({
       billing_phone: billingPhone.trim() || client?.phone || "—",
       billing_address: billingAddress.trim() || client?.address || "—",
       style: normalizeInvoiceStyle(style),
+      sender: normalizeSenderDetails(sender),
     };
   };
 
@@ -380,6 +390,7 @@ export default function Builder({
       const payload = buildPayload({
         idempotency_key: idem,
         invoice_number: nextFinalId,
+        sender: normalizeSenderDetails(sender),
         client,
         line_items: items.filter((i) => i.description.trim()),
         currency,
@@ -705,10 +716,53 @@ export default function Builder({
           </div>
         </section>
 
+        {/* 02 · your details & bank info */}
+        <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
+          <button
+            type="button"
+            onClick={() => setSenderOpen((v) => !v)}
+            aria-expanded={senderOpen}
+            className="flex w-full items-center justify-between gap-3 text-left"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Micro>02 · Your Details &amp; Bank Info</Micro>
+              {sender.name && (
+                <span className="hidden truncate rounded bg-paper px-2 py-0.5 font-mono text-[10.5px] font-bold text-ink sm:inline">
+                  {sender.name}
+                </span>
+              )}
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-mute">
+              <Landmark size={13} />
+              {senderOpen ? "hide" : "edit user & bank"}
+              <ChevronDown size={14} className={`transition ${senderOpen ? "rotate-180" : ""}`} />
+            </span>
+          </button>
+
+          <AnimatePresence initial={false}>
+            {senderOpen && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                className="overflow-hidden"
+              >
+                <div className="mt-4 border-t border-hair pt-4">
+                  <SenderDetailsEditor
+                    sender={sender}
+                    onChange={setSender}
+                    onSaveDefault={onSaveDefaultSender}
+                  />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </section>
+
         {/* line items */}
         <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
           <div className="mb-3 flex items-center justify-between">
-            <Micro>02 · Line Items</Micro>
+            <Micro>03 · Line Items</Micro>
             <span className="font-mono text-[10px] text-mute">{items.length} row{items.length > 1 ? "s" : ""}</span>
           </div>
 
@@ -843,7 +897,7 @@ export default function Builder({
 
         {/* settings */}
         <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
-          <Micro>03 · Invoice settings &amp; customized dates</Micro>
+          <Micro>04 · Invoice settings &amp; customized dates</Micro>
           <div className="mt-3 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3">
             <label className="block">
               <Label>Currency</Label>
@@ -930,7 +984,7 @@ export default function Builder({
           </label>
         </section>
 
-        {/* 04 · customize invoice */}
+        {/* 05 · customize invoice */}
         <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
           <button
             type="button"
@@ -939,7 +993,7 @@ export default function Builder({
             className="flex w-full items-center justify-between gap-3 text-left"
           >
             <span className="flex items-center gap-2">
-              <Micro>04 · Customize Invoice</Micro>
+              <Micro>05 · Customize Invoice</Micro>
               <span
                 className="inline-block h-3.5 w-3.5 rounded-full border border-black/15"
                 style={{ backgroundColor: style.accentColor }}
@@ -1122,149 +1176,36 @@ export default function Builder({
 
         <div className="relative">
           <TornEdge fill={style.paperColor} />
-          <div
-            data-testid="live-invoice-preview"
-            className={`relative overflow-hidden rounded-b-xl border border-t-0 border-hair px-4 pb-5 pt-4 sm:px-6 sm:pb-6 sm:pt-5 shadow-lift ${fontClassForStyle(style.fontStyle)}`}
-            style={{ backgroundColor: style.paperColor }}
-          >
-            {/* Top custom accent bar */}
-            <div className="absolute inset-x-0 top-0 h-1.5" style={{ backgroundColor: style.accentColor }} aria-hidden />
-
-            {/* Background logo watermark */}
-            <InvoiceWatermarkLayer style={style} />
-
-            <div className="relative z-10">
-              <div className="flex items-start justify-between gap-4 pt-1">
-                <div>
-                  <p className="font-mono text-[11.5px] font-bold tracking-[0.18em]" style={{ color: style.accentColor }}>
-                    {style.brandName || "CUT/ROOM"}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-mute">
-                    {style.brandTagline || "Post-production · editing & grade"}
-                  </p>
-                </div>
-                <div className="text-right">
-                  <p className="micro text-mute">{isEditingDraft ? "Draft" : "Invoice"}</p>
-                  <p className="font-mono text-[15px] font-bold tracking-tight" style={{ color: style.accentColor }}>
-                    {displayId}
-                  </p>
-                </div>
-              </div>
-
-              <div className="mt-5 grid grid-cols-1 gap-3 border-y border-hair py-3.5 sm:grid-cols-[1.35fr_1fr]">
-                <div className="min-w-0 space-y-1">
-                  <p className="micro text-mute">Billed to</p>
-                  <p className="mt-1 text-[13px] font-bold">{client?.name ?? "— select a client —"}</p>
-                  <p className="text-[12px] text-mute">{client?.company}</p>
-                  <p className="flex items-center gap-1.5 truncate font-mono text-[11px] text-mute">
-                    <Mail size={11} className="shrink-0" />
-                    <span className="truncate">{billingEmail || client?.email || "—"}</span>
-                  </p>
-                  <p className="flex items-center gap-1.5 font-mono text-[11px] text-mute">
-                    <Phone size={11} className="shrink-0" />
-                    <span>{billingPhone || client?.phone || "—"}</span>
-                  </p>
-                  <p className="flex items-start gap-1.5 text-[11px] leading-snug text-mute">
-                    <MapPin size={11} className="mt-0.5 shrink-0" />
-                    <span>{billingAddress || client?.address || "—"}</span>
-                  </p>
-                </div>
-                <div className="flex justify-between border-t border-hair pt-2.5 sm:block sm:border-t-0 sm:pt-0 sm:text-right">
-                  <div>
-                    <p className="micro text-mute">Issued</p>
-                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(issueIso)}</p>
-                  </div>
-                  <div className="text-right">
-                    <p className="micro sm:mt-2 text-mute">Due</p>
-                    <p className="mt-1 font-mono text-[12px] tabular">{fmtDate(dueIso)}</p>
-                  </div>
-                </div>
-              </div>
-
-              <ul className="mt-4 space-y-2.5">
-                <AnimatePresence initial={false}>
-                  {items
-                    .filter((i) => i.description.trim())
-                    .map((i) => (
-                      <motion.li
-                        key={i.id}
-                        layout
-                        initial={{ opacity: 0, y: -6 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -6 }}
-                        className="flex items-baseline justify-between gap-3 text-[12.5px]"
-                      >
-                        <span className="min-w-0 truncate">
-                          <span className="font-mono text-[11px] text-mute">{i.quantity}×</span> {i.description}
-                        </span>
-                        <span className="h-px flex-1 translate-y-[-3px] border-b border-dotted border-hair" />
-                        <span className="shrink-0 font-mono font-bold tabular">{money(i.quantity * i.unit_price, currency)}</span>
-                      </motion.li>
-                    ))}
-                </AnimatePresence>
-                {items.filter((i) => i.description.trim()).length === 0 && (
-                  <li className="py-6 text-center text-[12.5px] text-mute">Add a line item to see it here.</li>
-                )}
-              </ul>
-
-              <div className="mt-5 space-y-1.5 border-t border-hair pt-3 text-[12.5px]">
-                <Row label="Subtotal" value={money(totals.subtotal, currency)} />
-                {totals.discount > 0 && <Row label="Discount" value={`− ${money(totals.discount, currency)}`} />}
-                {taxRate > 0 && <Row label={`Tax ${taxRate}%`} value={money(totals.tax, currency)} />}
-              </div>
-
-              <div
-                className="mt-3 flex items-end justify-between gap-3 border-t-2 pt-3"
-                style={{ borderColor: style.accentColor }}
+          <InvoiceDocumentPreview
+            testId="live-invoice-preview"
+            invoiceId={displayId}
+            currency={currency}
+            taxRate={taxRate}
+            discount={discount}
+            issueDate={issueIso}
+            dueDate={dueIso}
+            projectContext={context}
+            client={client}
+            billingEmail={billingEmail}
+            billingPhone={billingPhone}
+            billingAddress={billingAddress}
+            items={items}
+            style={style}
+            sender={sender}
+            animateItems
+            footerAction={
+              <button
+                type="button"
+                disabled={!valid}
+                onClick={() => onDownloadDraftPdf(buildInvoiceSnapshot(isEditingDraft ? "draft" : invoiceStatus))}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 py-2.5 text-[12.5px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
               >
-                <div>
-                  <p className="micro text-mute">Total due</p>
-                  <p className="mt-1 font-mono text-[11px] text-mute">
-                    {dueDays === 0 ? "Due on receipt" : termMode === "custom" ? `Custom (${dueDays}d)` : `Net ${dueDays}`} · {currency}
-                  </p>
-                </div>
-                <p
-                  className="font-mono text-[clamp(1.4rem,3vw,1.9rem)] font-bold tracking-[-0.03em] tabular"
-                  style={{ color: style.accentColor }}
-                >
-                  <Counter value={totals.total} format={(n) => money(n, currency)} />
-                </p>
-              </div>
-
-              {context && (
-                <div className="mt-4 rounded-md bg-noteA/70 px-3 py-2">
-                  <p className="micro text-ink/55">Project</p>
-                  <p className="mt-1 text-[12.5px] leading-snug text-ink/85">{context}</p>
-                </div>
-              )}
-
-              {style.footerNote && (
-                <p className="mt-4 text-center font-mono text-[10.5px] text-mute">{style.footerNote}</p>
-              )}
-
-              <div className="mt-4 border-t border-hair pt-4">
-                <button
-                  type="button"
-                  disabled={!valid}
-                  onClick={() => onDownloadDraftPdf(buildInvoiceSnapshot(isEditingDraft ? "draft" : invoiceStatus))}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 py-2.5 text-[12.5px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
-                >
-                  <FileDown size={15} /> Download Invoice PDF
-                </button>
-              </div>
-            </div>
-          </div>
+                <FileDown size={15} /> Download Invoice PDF
+              </button>
+            }
+          />
         </div>
       </motion.aside>
-    </div>
-  );
-}
-
-function Row({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-baseline justify-between">
-      <span className="text-mute">{label}</span>
-      <span className="font-mono font-semibold tabular">{value}</span>
     </div>
   );
 }

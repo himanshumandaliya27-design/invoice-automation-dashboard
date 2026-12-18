@@ -31,6 +31,7 @@ export const DEFAULT_INVOICE_STYLE: InvoiceStyle = {
 
 export const INVOICE_ACCENT_PRESETS: { name: string; hex: string }[] = [
   { name: "Studio Ink", hex: "#111111" },
+  { name: "Ocean Teal", hex: "#0891B2" },
   { name: "Cobalt", hex: "#2563EB" },
   { name: "Emerald", hex: "#059669" },
   { name: "Amber", hex: "#B45309" },
@@ -99,6 +100,66 @@ export function normalizeInvoiceStyle(partial?: Partial<InvoiceStyle> | null): I
   };
 }
 
+export interface SenderDetails {
+  name: string;
+  email: string;
+  phone: string;
+  address: string;
+  invoiceTitle: string;
+  accountHolderName: string;
+  accountNumber: string;
+  ifscCode: string;
+  bankName: string;
+}
+
+export const DEFAULT_SENDER_DETAILS: SenderDetails = {
+  name: "",
+  email: "",
+  phone: "",
+  address: "",
+  invoiceTitle: "Proforma Invoice",
+  accountHolderName: "",
+  accountNumber: "",
+  ifscCode: "",
+  bankName: "",
+};
+
+function cleanSenderString(value: unknown, maxLen: number): string {
+  if (typeof value !== "string") return "";
+  return value.trim().slice(0, maxLen);
+}
+
+export function normalizeSenderDetails(partial?: Partial<SenderDetails> | null): SenderDetails {
+  const src = partial ?? {};
+  const title = cleanSenderString(src.invoiceTitle, 60);
+  return {
+    name: cleanSenderString(src.name, 120),
+    email: cleanSenderString(src.email, 160),
+    phone: cleanSenderString(src.phone, 60),
+    address: cleanSenderString(src.address, 240),
+    invoiceTitle: title || DEFAULT_SENDER_DETAILS.invoiceTitle,
+    accountHolderName: cleanSenderString(src.accountHolderName, 120),
+    accountNumber: cleanSenderString(src.accountNumber, 60),
+    ifscCode: cleanSenderString(src.ifscCode, 32).toUpperCase(),
+    bankName: cleanSenderString(src.bankName, 140),
+  };
+}
+
+export function hasCustomSenderData(sender?: Partial<SenderDetails> | null): boolean {
+  if (!sender) return false;
+  return Boolean(
+    sender.name?.trim() ||
+      sender.email?.trim() ||
+      sender.phone?.trim() ||
+      sender.address?.trim() ||
+      sender.accountHolderName?.trim() ||
+      sender.accountNumber?.trim() ||
+      sender.ifscCode?.trim() ||
+      sender.bankName?.trim() ||
+      (sender.invoiceTitle?.trim() && sender.invoiceTitle.trim() !== DEFAULT_SENDER_DETAILS.invoiceTitle),
+  );
+}
+
 export interface Client {
   id: string;
   name: string;
@@ -143,6 +204,7 @@ export interface Invoice {
   billing_phone?: string;
   billing_address?: string;
   style?: InvoiceStyle;
+  sender?: SenderDetails;
 }
 
 /* ------------------------------------------------------------------ clients */
@@ -309,6 +371,12 @@ export function fmtShortDate(value: string) {
   });
 }
 
+export function formatSlashDate(value: string): string {
+  const parts = parseCalendarParts(value);
+  if (!parts) return "—";
+  return `${String(parts.day).padStart(2, "0")}/${String(parts.month).padStart(2, "0")}/${String(parts.year).padStart(4, "0")}`;
+}
+
 export function dueLabel(inv: Invoice) {
   if (inv.status === "draft") return "not issued";
   if (inv.status === "paid") return "settled";
@@ -371,6 +439,116 @@ export function money(n: number, currency: Currency) {
     fmtCache.set(currency, f);
   }
   return f.format(Number.isFinite(n) ? n : 0);
+}
+
+const ONES_WORDS = [
+  "",
+  "One",
+  "Two",
+  "Three",
+  "Four",
+  "Five",
+  "Six",
+  "Seven",
+  "Eight",
+  "Nine",
+  "Ten",
+  "Eleven",
+  "Twelve",
+  "Thirteen",
+  "Fourteen",
+  "Fifteen",
+  "Sixteen",
+  "Seventeen",
+  "Eighteen",
+  "Nineteen",
+];
+const TENS_WORDS = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"];
+
+function twoDigitWords(n: number): string {
+  if (n === 0) return "";
+  if (n < 20) return ONES_WORDS[n];
+  const tens = Math.floor(n / 10);
+  const ones = n % 10;
+  return ones > 0 ? `${TENS_WORDS[tens]}-${ONES_WORDS[ones]}` : TENS_WORDS[tens];
+}
+
+function threeDigitWords(n: number, useAndBeforeTens = false): string {
+  const hundreds = Math.floor(n / 100);
+  const rem = n % 100;
+  const parts: string[] = [];
+  if (hundreds > 0) parts.push(`${ONES_WORDS[hundreds]} Hundred`);
+  if (rem > 0) {
+    if (hundreds > 0 && useAndBeforeTens) parts.push("And");
+    parts.push(twoDigitWords(rem));
+  }
+  return parts.join(" ");
+}
+
+function indianIntegerWords(n: number): string {
+  if (n === 0) return "Zero";
+  const parts: string[] = [];
+  const crores = Math.floor(n / 10_000_000);
+  let rem = n % 10_000_000;
+  const lakhs = Math.floor(rem / 100_000);
+  rem %= 100_000;
+  const thousands = Math.floor(rem / 1000);
+  const tail = rem % 1000;
+
+  if (crores > 0) parts.push(`${indianIntegerWords(crores)} Crore`);
+  if (lakhs > 0) parts.push(`${twoDigitWords(lakhs)} Lakh`);
+  if (thousands > 0) parts.push(`${twoDigitWords(thousands)} Thousand`);
+  if (tail > 0) {
+    if (parts.length > 0 && tail < 100) parts.push("And");
+    parts.push(threeDigitWords(tail, true));
+  }
+  return parts.join(" ");
+}
+
+function intlIntegerWords(n: number): string {
+  if (n === 0) return "Zero";
+  const scales: { value: number; label: string }[] = [
+    { value: 1_000_000_000, label: "Billion" },
+    { value: 1_000_000, label: "Million" },
+    { value: 1000, label: "Thousand" },
+  ];
+  const parts: string[] = [];
+  let rem = n;
+  for (const s of scales) {
+    const q = Math.floor(rem / s.value);
+    if (q > 0) {
+      parts.push(`${threeDigitWords(q)} ${s.label}`);
+      rem %= s.value;
+    }
+  }
+  if (rem > 0) {
+    if (parts.length > 0 && rem < 100) parts.push("And");
+    parts.push(threeDigitWords(rem, true));
+  }
+  return parts.join(" ");
+}
+
+export function amountToWords(amount: number, currency: Currency): string {
+  const safe = Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) : 0;
+  const whole = Math.floor(safe / 100);
+  const fraction = safe % 100;
+
+  const units: Record<Currency, { singular: string; plural: string; subSingular: string; subPlural: string }> = {
+    INR: { singular: "Rupee", plural: "Rupees", subSingular: "Paisa", subPlural: "Paise" },
+    USD: { singular: "Dollar", plural: "Dollars", subSingular: "Cent", subPlural: "Cents" },
+    EUR: { singular: "Euro", plural: "Euros", subSingular: "Cent", subPlural: "Cents" },
+    GBP: { singular: "Pound", plural: "Pounds", subSingular: "Pence", subPlural: "Pence" },
+  };
+  const u = units[currency] ?? units.USD;
+  const wholeWords = currency === "INR" ? indianIntegerWords(whole) : intlIntegerWords(whole);
+  const unitWord = whole === 1 ? u.singular : u.plural;
+
+  if (fraction === 0) {
+    return `${wholeWords} ${unitWord}`;
+  }
+  const fracWords = twoDigitWords(fraction);
+  const subWord = fraction === 1 ? u.subSingular : u.subPlural;
+  return `${wholeWords} ${unitWord} And ${fracWords} ${subWord}`;
 }
 
 export function itemsSummary(items: LineItem[]) {

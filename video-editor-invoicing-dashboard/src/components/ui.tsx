@@ -112,7 +112,7 @@ export function Polaroid({
       className={`w-[132px] bg-white p-2 pb-6 shadow-lift ${className}`}
     >
       <div className="relative h-[74px] w-full overflow-hidden bg-paper">
-        <img src={src} alt="" className="h-full w-full object-cover" loading="lazy" />
+        <img src={src} alt={caption} referrerPolicy="no-referrer" className="h-full w-full object-cover" loading="lazy" />
         <span className="absolute inset-0 ring-1 ring-inset ring-ink/10" />
       </div>
       <figcaption className="mt-1.5 truncate font-mono text-[9px] tracking-tight text-mute">{caption}</figcaption>

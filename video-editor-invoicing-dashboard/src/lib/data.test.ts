@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_INVOICE_STYLE,
   DEFAULT_NOTE,
+  DEFAULT_SENDER_DETAILS,
   SEED_CLIENTS,
   addDaysToDateInput,
+  amountToWords,
   cloneInvoiceAsNewDraftTemplate,
   convertCurrency,
   convertDraftToFinalInvoice,
@@ -12,6 +14,8 @@ import {
   dateInputToIso,
   diffDaysBetweenDateInputs,
   fmtDate,
+  formatSlashDate,
+  hasCustomSenderData,
   hexToRgb,
   isDateInRange,
   itemsSummary,
@@ -19,6 +23,7 @@ import {
   nextDraftId,
   nextInvoiceId,
   normalizeInvoiceStyle,
+  normalizeSenderDetails,
   seedInvoices,
   stripLegacySeedClients,
   stripLegacySeedInvoices,
@@ -385,3 +390,45 @@ test("Aivora AI legal docs include Privacy Policy, Terms of Service, 10-day tria
   assert.ok(termsText.includes("setup charge"));
   assert.ok(termsText.includes("monthly maintenance"));
 });
+
+test("amountToWords, formatSlashDate, and normalizeSenderDetails match Proforma Invoice structure", () => {
+  assert.equal(amountToWords(36050, "INR"), "Thirty-Six Thousand And Fifty Rupees");
+  assert.equal(amountToWords(150000, "INR"), "One Lakh Fifty Thousand Rupees");
+  assert.equal(amountToWords(1250.5, "USD"), "One Thousand Two Hundred And Fifty Dollars And Fifty Cents");
+  assert.equal(amountToWords(0, "INR"), "Zero Rupees");
+  assert.equal(formatSlashDate("2026-10-31T00:00:00.000Z"), "31/10/2026");
+
+  const sender = normalizeSenderDetails({
+    name: "  Ravi Rathod ",
+    email: " digiunites09@gmail.com ",
+    phone: " +91 98765 43210 ",
+    address: " Surat, Gujarat - 395010, India ",
+    accountHolderName: " Ravi Ramjibhai Rathod ",
+    accountNumber: " 91630100017975 ",
+    ifscCode: " barb0dbpuna ",
+    bankName: " Bank of Baroda Branch Punagam Surat ",
+    invoiceTitle: "",
+  });
+  assert.equal(sender.name, "Ravi Rathod");
+  assert.equal(sender.email, "digiunites09@gmail.com");
+  assert.equal(sender.ifscCode, "BARB0DBPUNA");
+  assert.equal(sender.invoiceTitle, "Proforma Invoice");
+  assert.equal(hasCustomSenderData(DEFAULT_SENDER_DETAILS), false);
+  assert.equal(hasCustomSenderData(sender), true);
+
+  const manyItems = Array.from({ length: 24 }, (_, idx) => ({
+    id: `li_${idx}`,
+    description: `Deliverable ${idx + 1}`,
+    quantity: 1,
+    unit_price: 550,
+  }));
+  const proformaPdf = createInvoicePdf(
+    makeTestInvoice({ currency: "INR", line_items: manyItems, sender }),
+    TEST_CLIENTS[0],
+    { ...DEFAULT_INVOICE_STYLE, accentColor: "#0891B2" },
+    sender,
+  );
+  assert.ok(proformaPdf.getNumberOfPages() >= 2);
+  assert.ok(proformaPdf.output().startsWith("%PDF-"));
+});
+

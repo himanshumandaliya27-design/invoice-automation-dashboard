@@ -40,6 +40,7 @@ alter table public.invoices add column if not exists due_days int not null defau
 alter table public.invoices add column if not exists paid_at timestamptz;
 alter table public.invoices add column if not exists turnaround_days int not null default 0;
 alter table public.invoices add column if not exists style jsonb;
+alter table public.invoices add column if not exists sender_profile jsonb not null default '{}'::jsonb;
 alter table public.invoices add column if not exists created_at timestamptz not null default now();
 alter table public.invoices add column if not exists updated_at timestamptz not null default now();
 
@@ -74,16 +75,19 @@ create table if not exists public.presets (
   updated_at timestamptz not null default now()
 );
 
--- 4. Per-user studio workspace settings (quick-edit note & default invoice branding)
+-- 4. Per-user studio workspace settings (quick-edit note, default invoice branding & user/bank profile)
 create table if not exists public.studio_settings (
   owner_id uuid primary key references auth.users(id) on delete cascade,
   display_name text not null default 'Ravi',
   email text not null default '',
   note text not null default '',
   invoice_style jsonb not null default '{}'::jsonb,
+  user_profile jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.studio_settings add column if not exists user_profile jsonb not null default '{}'::jsonb;
 
 -- Indexes
 create index if not exists idx_invoices_owner_id on public.invoices (owner_id);

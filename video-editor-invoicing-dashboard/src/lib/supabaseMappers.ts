@@ -1,6 +1,8 @@
 import {
   DEFAULT_INVOICE_STYLE,
+  hasCustomSenderData,
   normalizeInvoiceStyle,
+  normalizeSenderDetails,
   totalsOf,
   type Client,
   type Currency,
@@ -8,6 +10,7 @@ import {
   type InvoiceStyle,
   type LineItem,
   type Preset,
+  type SenderDetails,
   type Status,
 } from "./data";
 
@@ -37,6 +40,10 @@ export function sanitizeStyleForDb(style?: Partial<InvoiceStyle> | null): Invoic
     ...normalized,
     logoDataUrl,
   };
+}
+
+export function sanitizeSenderForDb(sender?: Partial<SenderDetails> | null): SenderDetails {
+  return normalizeSenderDetails(sender);
 }
 
 export function sanitizeLineItemsForDb(items: LineItem[]): LineItem[] {
@@ -169,6 +176,7 @@ export interface DbInvoiceRow {
   reminder_stage?: number | null;
   audit_log?: unknown;
   style?: Partial<InvoiceStyle> | null;
+  sender_profile?: Partial<SenderDetails> | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -219,6 +227,10 @@ export function mapInvoiceRowToUi(row: DbInvoiceRow): Invoice {
     billing_phone: typeof row.client_phone === "string" && row.client_phone ? row.client_phone : undefined,
     billing_address: typeof row.client_address === "string" && row.client_address ? row.client_address : undefined,
     style: row.style ? sanitizeStyleForDb(row.style) : undefined,
+    sender:
+      row.sender_profile && typeof row.sender_profile === "object" && hasCustomSenderData(row.sender_profile)
+        ? sanitizeSenderForDb(row.sender_profile)
+        : undefined,
   };
 }
 
@@ -272,6 +284,7 @@ export function buildInvoiceRowForDb(
       },
     ],
     style: sanitizeStyleForDb(invoice.style ?? DEFAULT_INVOICE_STYLE),
+    sender_profile: sanitizeSenderForDb(invoice.sender),
     updated_at: new Date().toISOString(),
   };
 }

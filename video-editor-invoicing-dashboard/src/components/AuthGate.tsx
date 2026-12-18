@@ -572,13 +572,6 @@ export default function AuthGate({
                     >
                       Create Account instead
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setAwaitingEmailHelp((v) => !v)}
-                      className="rounded border border-overdue/30 bg-white px-2.5 py-1 text-[11px] font-bold text-ink transition hover:border-ink"
-                    >
-                      {awaitingEmailHelp ? "Hide Supabase fix" : "Why isn't my login working?"}
-                    </button>
                   </div>
                 )}
                 {errMeta.needsEmailConfirm && !awaitingEmailHelp && (
@@ -600,7 +593,7 @@ export default function AuthGate({
                 className="mt-3 space-y-2.5 rounded-md border border-hair bg-paper px-3.5 py-3 text-[11.5px] leading-relaxed text-ink"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-ink">Fix account login &amp; email confirmation</span>
+                  <span className="font-bold text-ink">Not receiving email from Supabase?</span>
                   <button
                     type="button"
                     disabled={busy}
@@ -613,13 +606,13 @@ export default function AuthGate({
                 </div>
                 <ul className="list-disc space-y-1 pl-4 text-mute">
                   <li>
-                    <strong className="text-ink">Turn off email confirmation:</strong> Open <strong className="text-ink">Email Settings</strong> below and switch <strong className="text-ink">Confirm email OFF</strong> (default Supabase sends max 2 emails/hour and Gmail often blocks them).
+                    Default Supabase projects allow only <strong className="text-ink">2 emails per hour</strong> without Custom SMTP, and Gmail may filter them to <strong className="text-ink">Spam</strong>.
                   </li>
                   <li>
-                    <strong className="text-ink">&ldquo;Invalid email or password&rdquo; after signup?</strong> If this email already existed in Supabase (even unconfirmed), <strong className="text-ink">Create Account</strong> will not overwrite its old password.
+                    If you already signed up before with this email, Supabase silently skips sending a new signup email.
                   </li>
                   <li>
-                    <strong className="text-ink">Quickest fix:</strong> Open <strong className="text-ink">Auth Users</strong>, delete the old/unconfirmed user for your email (or click <strong className="text-ink">Add user &rarr; Create new user</strong> with <strong className="text-ink">Auto Confirm User</strong> checked), then sign in.
+                    <strong className="text-ink">Fastest fix:</strong> Open Supabase <strong className="text-ink">Email Provider</strong> settings and turn <strong className="text-ink">OFF &ldquo;Confirm email&rdquo;</strong>, or confirm your user manually under <strong className="text-ink">Authentication &rarr; Users</strong>.
                   </li>
                 </ul>
                 {projectRef && (

@@ -1,10 +1,14 @@
 import type { User } from "@supabase/supabase-js";
 import {
   DEFAULT_INVOICE_STYLE,
+  DEFAULT_SENDER_DETAILS,
+  hasCustomSenderData,
+  normalizeSenderDetails,
   type Client,
   type Invoice,
   type InvoiceStyle,
   type Preset,
+  type SenderDetails,
   type Status,
 } from "./data";
 import { supabase } from "./supabase";
@@ -18,6 +22,7 @@ import {
   mapInvoiceRowToUi,
   mapPresetRowToUi,
   sanitizeDocId,
+  sanitizeSenderForDb,
   sanitizeStyleForDb,
   statusCandidatesForDb,
   type DbInvoiceRow,
@@ -26,6 +31,7 @@ import {
 export interface WorkspaceData {
   note: string;
   invoiceStyle: InvoiceStyle;
+  senderProfile: SenderDetails;
   clients: Client[];
   presets: Preset[];
   invoices: Invoice[];
@@ -49,10 +55,13 @@ function formatSupabaseError(err: unknown, context: string): Error {
 
 export async function checkSupabaseSchema(): Promise<SchemaStatus> {
   const checks = [
-    { table: "invoices", cols: "invoice_number,owner_id,client_phone,client_address,due_days,paid_at,turnaround_days,style" },
+    {
+      table: "invoices",
+      cols: "invoice_number,owner_id,client_phone,client_address,due_days,paid_at,turnaround_days,style,sender_profile",
+    },
     { table: "clients", cols: "id,owner_id,name,email,phone,address,company,currency,tax_rate" },
     { table: "presets", cols: "id,owner_id,name,unit_price" },
-    { table: "studio_settings", cols: "owner_id,note,invoice_style" },
+    { table: "studio_settings", cols: "owner_id,note,invoice_style,user_profile" },
   ];
 
   const issues: string[] = [];
@@ -72,10 +81,12 @@ export async function checkSupabaseSchema(): Promise<SchemaStatus> {
 
 /* -------------------------------------------------------------- bootstrap */
 
-export async function ensureStudioSettings(user: User): Promise<{ note: string; invoiceStyle: InvoiceStyle }> {
+export async function ensureStudioSettings(
+  user: User,
+): Promise<{ note: string; invoiceStyle: InvoiceStyle; senderProfile: SenderDetails }> {
   const { data, error } = await supabase
     .from("studio_settings")
-    .select("note,invoice_style,display_name,email")
+    .select("note,invoice_style,display_name,email,user_profile")
     .eq("owner_id", user.id)
     .maybeSingle();
 
@@ -84,6 +95,12 @@ export async function ensureStudioSettings(user: User): Promise<{ note: string; 
   const ownerId = user.id;
   const displayName = String(user.user_metadata?.display_name || "Ravi").trim().slice(0, 120);
   const email = (user.email || "").trim().slice(0, 160);
+  const seededSender = normalizeSenderDetails({
+    ...DEFAULT_SENDER_DETAILS,
+    name: displayName === "Studio" ? "" : displayName,
+    email,
+    accountHolderName: displayName === "Studio" ? "" : displayName,
+  });
 
   if (!data) {
     const { error: insertErr } = await supabase.from("studio_settings").insert({
@@ -92,14 +109,31 @@ export async function ensureStudioSettings(user: User): Promise<{ note: string; 
       email,
       note: "",
       invoice_style: sanitizeStyleForDb(DEFAULT_INVOICE_STYLE),
+      user_profile: seededSender,
     });
     if (insertErr) throw formatSupabaseError(insertErr, "Initializing studio settings");
-    return { note: "", invoiceStyle: sanitizeStyleForDb(DEFAULT_INVOICE_STYLE) };
+    return {
+      note: "",
+      invoiceStyle: sanitizeStyleForDb(DEFAULT_INVOICE_STYLE),
+      senderProfile: seededSender,
+    };
   }
+
+  const storedProfile = (data.user_profile ?? null) as Partial<SenderDetails> | null;
+  const senderProfile = hasCustomSenderData(storedProfile)
+    ? normalizeSenderDetails(storedProfile)
+    : normalizeSenderDetails({
+        ...DEFAULT_SENDER_DETAILS,
+        name: typeof data.display_name === "string" && data.display_name.trim() && data.display_name !== "Studio"
+          ? data.display_name
+          : seededSender.name,
+        email: typeof data.email === "string" && data.email.trim() ? data.email : email,
+      });
 
   return {
     note: typeof data.note === "string" ? data.note : "",
     invoiceStyle: sanitizeStyleForDb(data.invoice_style as Partial<InvoiceStyle> | undefined),
+    senderProfile,
   };
 }
 
@@ -119,6 +153,7 @@ export async function fetchAllStudioData(user: User): Promise<WorkspaceData> {
   return {
     note: settings.note,
     invoiceStyle: settings.invoiceStyle,
+    senderProfile: settings.senderProfile,
     clients: (clientsRes.data ?? []).map((r) => mapClientRowToUi(r as Record<string, unknown>)),
     presets: (presetsRes.data ?? []).map((r) => mapPresetRowToUi(r as Record<string, unknown>)),
     invoices: (invoicesRes.data ?? []).map((r) => mapInvoiceRowToUi(r as DbInvoiceRow)),
@@ -161,6 +196,22 @@ export async function saveWorkspaceDefaultStyle(uid: string, style: InvoiceStyle
     })
     .eq("owner_id", uid);
   if (error) throw formatSupabaseError(error, "Saving default invoice style");
+}
+
+export async function saveWorkspaceSenderProfile(uid: string, sender: SenderDetails): Promise<void> {
+  const clean = sanitizeSenderForDb(sender);
+  const patch: Record<string, unknown> = {
+    user_profile: clean,
+    updated_at: new Date().toISOString(),
+  };
+  if (clean.name) patch.display_name = clean.name;
+  if (clean.email) patch.email = clean.email;
+
+  const { error } = await supabase
+    .from("studio_settings")
+    .update(patch)
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Saving default user & bank details");
 }
 
 /* ---------------------------------------------------------------- clients */
@@ -410,4 +461,16 @@ export async function updateInvoiceStyleRow(invoiceNumber: string, style: Invoic
     })
     .eq("invoice_number", id);
   if (error) throw formatSupabaseError(error, "Updating invoice appearance");
+}
+
+export async function updateInvoiceSenderRow(invoiceNumber: string, sender: SenderDetails): Promise<void> {
+  const id = sanitizeDocId(invoiceNumber, "INV");
+  const { error } = await supabase
+    .from("invoices")
+    .update({
+      sender_profile: sanitizeSenderForDb(sender),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("invoice_number", id);
+  if (error) throw formatSupabaseError(error, "Updating invoice user & bank details");
 }

@@ -7,7 +7,6 @@ import {
   Eye,
   FileDown,
   FilePenLine,
-  FileText,
   Plus,
   RefreshCw,
   Search,
@@ -33,7 +32,18 @@ import {
   type Status,
 } from "../lib/data";
 import { usePersistent } from "../lib/store";
-import { Counter, Micro, StatusPill } from "./ui";
+import {
+  ClapperSticker,
+  Counter,
+  Micro,
+  Polaroid,
+  RecPill,
+  ScissorsSticker,
+  StatusPill,
+  Tape,
+  WaveformStrip,
+  WheelSticker,
+} from "./ui";
 
 const DISPLAY_CURRENCIES: Currency[] = ["INR", "USD", "EUR", "GBP"];
 
@@ -52,6 +62,7 @@ interface Props {
   invoices: Invoice[];
   clients: Client[];
   note: string;
+  studioName?: string;
   onSaveNote: (next: string) => void;
   highlight?: string | null;
   onNew: () => void;
@@ -70,6 +81,7 @@ export default function Ledger({
   invoices,
   clients,
   note,
+  studioName = "Ravi",
   onSaveNote,
   highlight,
   onNew,
@@ -166,6 +178,8 @@ export default function Ledger({
   const topMax = topClients.length ? topClients[0][1] : 1;
 
   const today = new Date();
+  const hour = today.getHours();
+  const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
   const hasAnyData = invoices.length > 0 || clients.length > 0 || note.trim().length > 0;
 
   return (
@@ -175,24 +189,33 @@ export default function Ledger({
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
-        className="overflow-hidden rounded-2xl border border-hair bg-white shadow-sheet"
+        className="relative overflow-hidden rounded-2xl border border-hair bg-white shadow-sheet"
       >
-        <div className="h-1 w-full bg-ink" aria-hidden />
-        <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-5 sm:px-7 sm:py-6">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <Micro className="text-ink">CUT/ROOM · Billing Workspace</Micro>
-              <span className="hidden h-3 w-px bg-hair sm:block" />
+        <img
+          src="/images/desk-banner.jpg"
+          alt=""
+          aria-hidden
+          referrerPolicy="no-referrer"
+          className="pointer-events-none absolute inset-y-0 right-0 h-full w-full object-cover object-right opacity-15 sm:w-3/5 sm:opacity-30"
+        />
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-0 bg-gradient-to-r from-white via-white/95 to-white/60 sm:to-white/15"
+        />
+        <div className="relative z-10 flex items-center justify-between gap-6 px-5 py-6 sm:px-8 sm:py-7">
+          <div className="min-w-0 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-3">
+              <Micro className="text-ink">CUT/ROOM · Studio Ledger</Micro>
               <span className="font-mono text-[11px] text-mute">
-                {today.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "long", year: "numeric" })}
+                {today.toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "long" })}
               </span>
             </div>
-            <h1 className="mt-2 text-[clamp(1.5rem,3vw,2.15rem)] font-extrabold leading-tight tracking-[-0.035em]">
-              Invoice &amp; Client Overview
+            <h1 className="mt-2.5 text-[clamp(1.75rem,3.4vw,2.55rem)] font-extrabold leading-[1.08] tracking-[-0.035em] text-ink">
+              {greeting}, {studioName}.
             </h1>
-            <p className="mt-1.5 max-w-xl text-sm text-mute">
+            <p className="mt-2 max-w-xl text-[13.5px] text-mute">
               {kpi.sentCount === 0 && kpi.draftCount === 0 ? (
-                <>Workspace is clean — create a new invoice or add a client to get started.</>
+                <>No invoices on the desk yet — create your first invoice or save a draft.</>
               ) : (
                 <>
                   {kpi.sentCount} {kpi.sentCount === 1 ? "invoice" : "invoices"} issued —{" "}
@@ -201,35 +224,53 @@ export default function Ledger({
                 </>
               )}
             </p>
+            <div className="mt-5 flex flex-wrap items-center gap-4">
+              <RecPill />
+              <WaveformStrip />
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onNew}
-              className="group inline-flex items-center justify-center gap-2 rounded-lg bg-ink px-4 py-2.5 text-sm font-bold text-white transition hover:bg-black active:scale-[0.98]"
-            >
-              <Plus size={16} />
-              New Invoice
-            </button>
+          <div className="relative hidden shrink-0 items-center gap-3 pr-2 lg:flex" aria-hidden>
+            <ClapperSticker className="absolute -top-5 left-[116px] z-20" />
+            <Polaroid src="/images/frame-01.jpg" caption="CUT_REEL_01.mov" rotate={-4} />
+            <Polaroid src="/images/frame-02.jpg" caption="GRADE_REF_v3.png" rotate={3} className="-mt-2" />
           </div>
         </div>
       </motion.header>
 
       {/* --------------------------------------------------------- toolbar */}
       <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
-        <div className="relative w-full sm:min-w-[240px] sm:max-w-sm sm:flex-1">
-          <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-mute" />
+        <div className="relative w-full sm:min-w-[260px] sm:max-w-sm sm:flex-1">
+          <Search size={16} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-mute" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search invoice, client, project…"
             aria-label="Search invoices"
-            className="w-full rounded-lg border border-hair bg-white py-2.5 pl-9 pr-4 text-sm placeholder:text-mute/80 transition focus:border-ink focus:outline-none focus:ring-2 focus:ring-ink/10"
+            className="w-full rounded-full border border-hair bg-white py-2.5 pl-10 pr-4 text-sm shadow-[0_1px_1px_rgba(17,17,17,0.03)] placeholder:text-mute/80 transition focus:border-ink focus:outline-none focus:ring-2 focus:ring-ink/10"
           />
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center rounded-lg border border-hair bg-white px-2.5 py-2" title="Dashboard summary currency">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onNew}
+            className="inline-flex items-center justify-center gap-2 rounded-full bg-ink px-5 py-2.5 text-[13.5px] font-bold text-white shadow-sheet transition hover:bg-black active:scale-[0.98]"
+          >
+            <Plus size={15} />
+            New Invoice
+          </button>
+          <button
+            type="button"
+            onClick={onExportClientsCsv}
+            className="inline-flex flex-1 items-center justify-center gap-2 rounded-full border border-hair bg-white px-4 py-2.5 text-[13px] font-bold text-ink shadow-[0_1px_1px_rgba(17,17,17,0.03)] transition hover:border-ink active:scale-[0.98] sm:flex-initial"
+          >
+            <Download size={14} />
+            Export Clients CSV
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+          <div className="flex items-center rounded-full border border-hair bg-white px-3.5 py-2 shadow-[0_1px_1px_rgba(17,17,17,0.03)]" title="Dashboard summary currency">
             <span className="mr-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-mute">Currency</span>
             <select
               aria-label="Dashboard display currency"
@@ -244,19 +285,11 @@ export default function Ledger({
               ))}
             </select>
           </div>
-          <button
-            type="button"
-            onClick={onExportClientsCsv}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-hair bg-white px-3.5 py-2 text-[13px] font-bold text-ink transition hover:border-ink active:scale-[0.98] sm:flex-initial"
-          >
-            <Download size={14} />
-            Export Clients CSV
-          </button>
           {hasAnyData && (
             <button
               type="button"
               onClick={onClearAllData}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-hair bg-white px-3.5 py-2 text-[13px] font-bold text-overdue transition hover:border-overdue"
+              className="inline-flex items-center justify-center gap-1.5 rounded-full border border-hair bg-white px-3.5 py-2 text-[12.5px] font-bold text-overdue shadow-[0_1px_1px_rgba(17,17,17,0.03)] transition hover:border-overdue"
             >
               <Trash2 size={14} />
               Clear All Data
@@ -672,17 +705,18 @@ export default function Ledger({
           </div>
 
           {rows.length === 0 && (
-            <div className="flex flex-col items-center gap-3 px-6 py-14 text-center">
-              <span className="flex h-12 w-12 items-center justify-center rounded-xl border border-hair bg-paper text-mute">
-                <FileText size={22} />
-              </span>
-              <p className="text-sm font-bold">{invoices.length === 0 ? "No invoices yet." : "No matching invoices."}</p>
+            <div className="flex flex-col items-center gap-3 px-6 py-16 text-center">
+              <div className="relative flex h-14 w-20 items-center justify-center" aria-hidden>
+                <WheelSticker className="relative -translate-x-2" />
+                <ScissorsSticker className="absolute -right-1 bottom-0" />
+              </div>
+              <p className="text-sm font-extrabold text-ink">{invoices.length === 0 ? "No invoices yet." : "No matching invoices."}</p>
               <p className="max-w-xs text-[13px] text-mute">
                 {invoices.length === 0
-                  ? "Create your first invoice or save a draft to start tracking your billing."
+                  ? "Create your first invoice or save a draft to start tracking your studio ledger."
                   : `Nothing matches “${query || FILTERS.find((f) => f.key === filter)?.label}”. Clear the filter or create a new invoice.`}
               </p>
-              <button onClick={onNew} className="mt-1 rounded-lg bg-ink px-4 py-2 text-[12px] font-bold text-white">
+              <button onClick={onNew} className="mt-1 rounded-full bg-ink px-5 py-2 text-[12.5px] font-bold text-white shadow-sheet transition hover:bg-black">
                 + New Invoice
               </button>
             </div>
@@ -696,6 +730,7 @@ export default function Ledger({
           <div className="overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
             <div className="flex items-center justify-between border-b border-hair px-4 py-3">
               <Micro>Recent Activity</Micro>
+              <span className="font-mono text-[10px] text-mute/70">TC</span>
             </div>
             {activity.length === 0 ? (
               <p className="px-4 py-6 text-center text-[12.5px] text-mute">No recent activity yet.</p>
@@ -864,13 +899,16 @@ function QuickNotesCard({ note, onSaveNote }: { note: string; onSaveNote: (next:
     debounceTimer.current = window.setTimeout(() => commit(v), 1200);
   };
 
+  const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0;
+
   return (
-    <div className="overflow-hidden rounded-xl border border-hair bg-white shadow-sheet">
-      <div className="flex items-center justify-between border-b border-hair px-4 py-3">
-        <Micro>Workspace Notes</Micro>
-        {saved && <span className="font-mono text-[10px] font-bold text-paid">saved</span>}
-      </div>
-      <div className="p-4">
+    <div className="relative pt-2">
+      <Tape className="-top-0.5 left-1/2 z-20 -translate-x-1/2 rotate-[-1deg]" width={64} />
+      <div className="relative overflow-hidden rounded-sm border border-[#ede49c] bg-noteA px-5 pb-4 pt-5 shadow-sheet transition-transform lg:rotate-[0.75deg] hover:rotate-0">
+        <div className="flex items-center justify-between">
+          <Micro className="text-ink/75">Quick Edit Notes</Micro>
+          {saved && <span className="font-mono text-[10px] font-bold text-paid">saved</span>}
+        </div>
         <textarea
           value={text}
           onChange={(e) => update(e.target.value)}
@@ -878,12 +916,16 @@ function QuickNotesCard({ note, onSaveNote }: { note: string; onSaveNote: (next:
             window.clearTimeout(debounceTimer.current);
             commit(text);
           }}
-          rows={4}
+          rows={5}
           maxLength={4000}
-          aria-label="Workspace notes and follow-up reminders"
-          placeholder="Add follow-up reminders or billing notes…"
-          className="w-full resize-none rounded-lg border border-hair bg-paper/50 p-3 text-[13px] leading-relaxed text-ink placeholder:text-mute/70 focus:border-ink focus:bg-white focus:outline-none"
+          aria-label="Quick edit notes and follow-up reminders"
+          placeholder="Follow-up reminders…"
+          className="mt-2.5 w-full resize-none border-0 bg-transparent p-0 font-hand text-[22px] leading-[1.3] text-ink/90 placeholder:text-ink/45 focus:outline-none focus:ring-0"
         />
+        <div className="mt-3 flex items-center justify-between border-t border-ink/10 pt-2.5 font-mono text-[10px] tracking-wider text-ink/55">
+          <span>FOLLOW-UP</span>
+          <span>{wordCount} w</span>
+        </div>
       </div>
     </div>
   );
