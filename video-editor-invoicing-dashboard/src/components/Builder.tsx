@@ -180,6 +180,7 @@ export default function Builder({
   );
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState("");
+  const [connectingGoogle, setConnectingGoogle] = useState(false);
   const [idem, setIdem] = useState(() => editingInvoice?.idempotency_key || uuid());
 
   // Sync form state whenever user switches to editing a draft, updating an existing invoice, or duplicating
@@ -370,6 +371,26 @@ export default function Builder({
     onSaveDraft(snapshot, isEditingDraft);
     onSelectDraft(snapshot);
   };
+
+  async function handleConnectGoogleDirect() {
+    if (connectingGoogle) return;
+    setConnectingGoogle(true);
+    try {
+      const { authUrl } = await backendApi.connectGoogle();
+      window.location.href = authUrl;
+    } catch (err) {
+      const msg =
+        err instanceof BackendApiError
+          ? err.isUnauthorized
+            ? "Your session expired. Please sign in again."
+            : err.message
+          : err instanceof Error
+            ? err.message
+            : "Could not start Google connection.";
+      onResult({ ok: false, message: "Google Connect Failed", detail: msg });
+      setConnectingGoogle(false);
+    }
+  }
 
   async function saveExistingUpdate(notifyWebhook: boolean) {
     if (!client || !valid || !isUpdatingExisting || phase === "sending" || phase === "sent") return;
@@ -1114,10 +1135,11 @@ export default function Builder({
               </div>
               <button
                 type="button"
-                onClick={onOpenSettings}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[11.5px] font-bold text-white transition hover:bg-black"
+                disabled={connectingGoogle}
+                onClick={() => void handleConnectGoogleDirect()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[11.5px] font-bold text-white transition hover:bg-black disabled:opacity-60"
               >
-                Connect Gmail &amp; Drive
+                {connectingGoogle ? "Connecting..." : "Connect Gmail & Drive"}
               </button>
             </div>
           )}

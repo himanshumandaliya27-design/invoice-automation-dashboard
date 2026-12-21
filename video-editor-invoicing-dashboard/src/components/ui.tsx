@@ -249,7 +249,7 @@ export function Modal({
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-4 sm:items-center">
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-4 sm:p-6">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -265,7 +265,7 @@ export function Modal({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.99 }}
             transition={{ type: "spring", stiffness: 320, damping: 28 }}
-            className={`relative my-8 w-full ${width} overflow-hidden rounded-xl border border-hair bg-white shadow-lift`}
+            className={`relative my-auto w-full ${width} overflow-hidden rounded-xl border border-hair bg-white shadow-lift`}
           >
             <div className="flex items-start justify-between gap-4 border-b border-hair px-6 py-4">
               <div>
