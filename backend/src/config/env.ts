@@ -1,13 +1,44 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
-const hex64 = z
-  .string()
-  .regex(/^[0-9a-fA-F]{64}$/, 'Must be a 64-character hex string (32 random bytes)');
+/**
+ * Trims leading/trailing whitespace and strips a matching pair of accidental
+ * surrounding single or double quotes often introduced when pasting into Railway.
+ */
+export function cleanEnvString(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw;
+  let value = raw.trim();
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+const cleanUrl = (stripTrailingSlash = true) =>
+  z.preprocess(
+    (v) => {
+      const cleaned = cleanEnvString(v);
+      return typeof cleaned === 'string' && stripTrailingSlash
+        ? cleaned.replace(/\/+$/, '')
+        : cleaned;
+    },
+    z.string().url()
+  );
+
+const cleanRequiredString = (minLen: number) =>
+  z.preprocess(cleanEnvString, z.string().min(minLen));
+
+const hex64 = z.preprocess(
+  cleanEnvString,
+  z.string().regex(/^[0-9a-fA-F]{64}$/, 'Must be a 64-character hex string (32 random bytes)')
+);
 
 const optionalString = z
-  .string()
-  .optional()
+  .preprocess(cleanEnvString, z.string().optional())
   .transform((v) => {
     const trimmed = v?.trim();
     return trimmed && trimmed.length > 0 ? trimmed : undefined;
@@ -18,31 +49,31 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   TZ: z.string().default('Asia/Kolkata'),
 
-  FRONTEND_URL: z.string().url(),
-  BACKEND_URL: z.string().url(),
+  FRONTEND_URL: cleanUrl(),
+  BACKEND_URL: cleanUrl(),
   CORS_ALLOWED_ORIGINS: z
     .string()
     .min(1)
     .transform((raw) =>
       raw
         .split(',')
-        .map((s) => s.trim())
+        .map((s) => String(cleanEnvString(s)))
         .filter(Boolean)
     ),
 
-  SUPABASE_URL: z.string().url(),
-  SUPABASE_SERVICE_ROLE_KEY: z.string().min(20),
+  SUPABASE_URL: cleanUrl(),
+  SUPABASE_SERVICE_ROLE_KEY: cleanRequiredString(20),
 
-  GEMINI_API_KEY: z.string().min(10),
+  GEMINI_API_KEY: cleanRequiredString(10),
   GEMINI_MODEL: z.string().default('gemini-4-hydrogen'),
 
-  GOTENBERG_URL: z.string().url(),
+  GOTENBERG_URL: cleanUrl(),
   GOTENBERG_BASIC_AUTH_USER: optionalString,
   GOTENBERG_BASIC_AUTH_PASS: optionalString,
 
-  GOOGLE_CLIENT_ID: z.string().min(10),
-  GOOGLE_CLIENT_SECRET: z.string().min(6),
-  GOOGLE_REDIRECT_URI: z.string().url(),
+  GOOGLE_CLIENT_ID: cleanRequiredString(10),
+  GOOGLE_CLIENT_SECRET: cleanRequiredString(6),
+  GOOGLE_REDIRECT_URI: cleanUrl(false),
 
   TOKEN_ENCRYPTION_KEY: hex64,
   APPROVAL_HMAC_SECRET: hex64,
@@ -72,6 +103,7 @@ export const env = {
   FRONTEND_URL: parsed.data.FRONTEND_URL.replace(/\/+$/, ''),
   BACKEND_URL: parsed.data.BACKEND_URL.replace(/\/+$/, ''),
   GOTENBERG_URL: parsed.data.GOTENBERG_URL.replace(/\/+$/, ''),
+  SUPABASE_URL: parsed.data.SUPABASE_URL.replace(/\/+$/, ''),
 } as const;
 
 export type AppEnv = typeof env;

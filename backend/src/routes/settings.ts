@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { supabaseAdmin } from '../lib/supabase.js';
+import { logger } from '../lib/logger.js';
+import { getSupabaseKeyKind, supabaseAdmin } from '../lib/supabase.js';
 import { HttpError } from '../middleware/errorHandler.js';
 import { verifySupabaseJwt } from '../middleware/verifySupabaseJwt.js';
 import { ensureStudioSettings } from '../services/invoiceSequence.js';
@@ -62,12 +63,59 @@ const updateSettingsSchema = z.object({
     .optional(),
 });
 
-async function getSafeGoogleStatus(ownerId: string) {
-  const { data } = await supabaseAdmin
+function toSettingsDbError(
+  err: unknown,
+  context: string,
+  requestId?: string
+): HttpError {
+  const errObj = err && typeof err === 'object' ? (err as { message?: unknown; code?: unknown }) : null;
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : String(err);
+  const dbCode = typeof errObj?.code === 'string' ? errObj.code : null;
+  const lower = message.toLowerCase();
+  const isKeyMisconfig =
+    lower.includes('invalid api key') ||
+    lower.includes('no api key') ||
+    lower.includes('permission denied') ||
+    lower.includes('jwt');
+
+  logger.error('Settings database operation failed', {
+    requestId: requestId ?? null,
+    context,
+    reason: isKeyMisconfig ? 'supabase_service_key_or_permission_error' : 'db_error',
+    dbCode,
+    dbMessage: message,
+    keyKind: getSupabaseKeyKind(),
+  });
+
+  return new HttpError(
+    500,
+    isKeyMisconfig ? 'DB_AUTH_MISCONFIGURED' : 'DB_ERROR',
+    isKeyMisconfig
+      ? 'Server database configuration error. Check SUPABASE_SERVICE_ROLE_KEY on the server.'
+      : `Failed to ${context}: ${message}`
+  );
+}
+
+async function getSafeGoogleStatus(ownerId: string, requestId?: string) {
+  const { data, error } = await supabaseAdmin
     .from('google_integrations')
     .select('google_email, gdrive_folder_id, gdrive_folder_name, connected_at, is_active')
     .eq('owner_id', ownerId)
     .maybeSingle();
+
+  if (error) {
+    logger.warn('Failed to fetch google_integrations status', {
+      requestId: requestId ?? null,
+      dbCode: error.code ?? null,
+      dbMessage: error.message,
+      keyKind: getSupabaseKeyKind(),
+    });
+  }
 
   if (!data || !data.is_active) {
     return {
@@ -89,10 +137,13 @@ async function getSafeGoogleStatus(ownerId: string) {
 
 settingsRouter.get('/', verifySupabaseJwt, async (req, res) => {
   const ownerId = req.user!.id;
-  const [settings, googleConnection] = await Promise.all([
-    ensureStudioSettings(ownerId, req.user?.email ?? ''),
-    getSafeGoogleStatus(ownerId),
-  ]);
+  let settings;
+  try {
+    settings = await ensureStudioSettings(ownerId, req.user?.email ?? '');
+  } catch (err) {
+    throw toSettingsDbError(err, 'load settings', req.requestId);
+  }
+  const googleConnection = await getSafeGoogleStatus(ownerId, req.requestId);
 
   res.status(200).json({
     settings,
@@ -103,7 +154,12 @@ settingsRouter.get('/', verifySupabaseJwt, async (req, res) => {
 settingsRouter.put('/', verifySupabaseJwt, async (req, res) => {
   const ownerId = req.user!.id;
   const body = updateSettingsSchema.parse(req.body);
-  const current = await ensureStudioSettings(ownerId, req.user?.email ?? '');
+  let current;
+  try {
+    current = await ensureStudioSettings(ownerId, req.user?.email ?? '');
+  } catch (err) {
+    throw toSettingsDbError(err, 'load settings before update', req.requestId);
+  }
 
   const mergedStyle = {
     ...(current.invoice_style ?? {}),
@@ -170,10 +226,10 @@ settingsRouter.put('/', verifySupabaseJwt, async (req, res) => {
     .single();
 
   if (error || !updated) {
-    throw new HttpError(500, 'DB_ERROR', `Failed to save settings: ${error?.message ?? 'unknown'}`);
+    throw toSettingsDbError(error ?? new Error('unknown'), 'save settings', req.requestId);
   }
 
-  const googleConnection = await getSafeGoogleStatus(ownerId);
+  const googleConnection = await getSafeGoogleStatus(ownerId, req.requestId);
   res.status(200).json({
     settings: updated,
     googleConnection,
