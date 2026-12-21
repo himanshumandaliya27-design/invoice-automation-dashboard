@@ -3,6 +3,7 @@ FROM node:22-alpine AS frontend-builder
 WORKDIR /app
 
 COPY supabase-config.json ./supabase-config.json
+COPY supabase-schema.sql ./supabase-schema.sql
 COPY video-editor-invoicing-dashboard/package.json ./video-editor-invoicing-dashboard/package.json
 
 WORKDIR /app/video-editor-invoicing-dashboard
