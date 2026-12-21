@@ -73,6 +73,8 @@ interface Props {
   onResend: (inv: Invoice) => void;
   onEditInvoice: (inv: Invoice) => void;
   onConvertDraft: (inv: Invoice) => void;
+  onApproveInvoice: (inv: Invoice) => void;
+  onRejectInvoice: (inv: Invoice) => void;
   onDeleteInvoice: (inv: Invoice) => void;
   onClearAllData: () => void;
 }
@@ -92,6 +94,8 @@ export default function Ledger({
   onResend,
   onEditInvoice,
   onConvertDraft,
+  onApproveInvoice,
+  onRejectInvoice,
   onDeleteInvoice,
   onClearAllData,
 }: Props) {
@@ -522,6 +526,37 @@ export default function Ledger({
                           <Trash2 size={13} /> Delete
                         </button>
                       </>
+                    ) : inv.status === "pending" ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onApproveInvoice(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md bg-paid px-2 py-2 text-[11.5px] font-bold text-white"
+                        >
+                          <Check size={13} /> Approve &amp; Send
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRejectInvoice(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-overdue/40 bg-overduesoft px-2 py-2 text-[11.5px] font-bold text-overdue"
+                        >
+                          <X size={13} /> Decline
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onBreakdown(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                        >
+                          <Eye size={13} /> Details
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDownloadPdf(inv)}
+                          className="inline-flex items-center justify-center gap-1 rounded-md border border-hair bg-paper px-2 py-2 text-[11.5px] font-bold text-ink active:bg-hair"
+                        >
+                          <FileDown size={13} /> PDF
+                        </button>
+                      </>
                     ) : (
                       <>
                         <button
@@ -657,6 +692,34 @@ export default function Ledger({
                                   icon={<Trash2 size={15} />}
                                 />
                               </>
+                            ) : inv.status === "pending" ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onApproveInvoice(inv)}
+                                  className="inline-flex items-center gap-1 rounded-md bg-paid px-2 py-1 text-[11px] font-bold text-white transition hover:opacity-90"
+                                >
+                                  <Check size={12} /> Approve &amp; Send
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onRejectInvoice(inv)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-overdue/30 bg-overduesoft px-2 py-1 text-[11px] font-bold text-overdue transition hover:border-overdue"
+                                >
+                                  <X size={12} /> Decline
+                                </button>
+                                <IconBtn
+                                  title={`View details ${inv.id}`}
+                                  onClick={() => onBreakdown(inv)}
+                                  icon={<Eye size={15} />}
+                                />
+                                <IconBtn
+                                  title={`Delete invoice ${inv.id}`}
+                                  onClick={() => onDeleteInvoice(inv)}
+                                  danger
+                                  icon={<Trash2 size={15} />}
+                                />
+                              </>
                             ) : (
                               <>
                                 <IconBtn
@@ -682,7 +745,7 @@ export default function Ledger({
                                   icon={<Eye size={15} />}
                                 />
                                 <IconBtn
-                                  title={`Resend ${inv.id} to webhook`}
+                                  title={`Resend ${inv.id} via email`}
                                   onClick={() => onResend(inv)}
                                   icon={<RefreshCw size={15} />}
                                 />

@@ -210,6 +210,9 @@ export function mapInvoiceRowToUi(row: DbInvoiceRow): Invoice {
 
   return {
     id: String(row.invoice_number || row.invoice_id || `INV-${Date.now()}`),
+    invoice_id: typeof row.invoice_id === "string" && row.invoice_id ? row.invoice_id : undefined,
+    pdf_drive_url:
+      typeof row.pdf_drive_url === "string" && row.pdf_drive_url ? row.pdf_drive_url : undefined,
     client_id: String(row.client_id ?? ""),
     project_context: String(row.project_context ?? ""),
     currency: clampCurrency(row.currency),

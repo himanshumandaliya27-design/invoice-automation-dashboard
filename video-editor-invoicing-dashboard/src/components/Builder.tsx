@@ -34,7 +34,8 @@ import {
   type SenderDetails,
   type Status,
 } from "../lib/data";
-import { buildPayload, dispatchInvoice, uuid, type WebhookConfig } from "../lib/store";
+import { BackendApiError, backendApi } from "../lib/backendApi";
+import { uuid } from "../lib/store";
 import { Label, Micro, inputCls } from "./ui";
 import InvoiceDocumentPreview from "./InvoiceDocumentPreview";
 import SenderDetailsEditor from "./SenderDetailsEditor";
@@ -54,7 +55,6 @@ interface Props {
   clients: Client[];
   presets: Preset[];
   invoices: Invoice[];
-  cfg: WebhookConfig;
   defaultStyle: InvoiceStyle;
   defaultSender: SenderDetails;
   editingInvoice: Invoice | null;
@@ -62,11 +62,22 @@ interface Props {
   onSaveDefaultSender: (sender: SenderDetails) => void;
   onSelectDraft: (draft: Invoice | null) => void;
   onSaveDraft: (draft: Invoice, isUpdate: boolean) => void;
-  onUpdateInvoice: (invoice: Invoice, notifyWebhook: boolean) => Promise<void>;
+  onUpdateInvoice: (invoice: Invoice, resendAfterUpdate: boolean) => Promise<void>;
   onDeleteDraft: (id: string) => void;
   onRequestDeleteInvoice: (inv: Invoice) => void;
   onAddClient: (c: Omit<Client, "id">) => Client;
-  onResult: (r: { ok: boolean; message: string; detail?: string; invoice?: Invoice; convertedFromDraftId?: string }) => void;
+  onResult: (r: {
+    ok: boolean;
+    status?: "Sent" | "Pending Approval" | "duplicate";
+    message: string;
+    detail?: string;
+    invoiceNumber?: string;
+    invoiceId?: string;
+    pdfDriveUrl?: string | null;
+    convertedFromDraftId?: string;
+    googleNotConnected?: boolean;
+    unauthorized?: boolean;
+  }) => void;
   onDownloadDraftPdf: (inv: Invoice) => void;
   onOpenSettings: () => void;
   onCancel: () => void;
@@ -78,7 +89,6 @@ export default function Builder({
   clients,
   presets,
   invoices,
-  cfg,
   defaultStyle,
   defaultSender,
   editingInvoice,
@@ -387,45 +397,101 @@ export default function Builder({
     setPhase("sending");
     setError("");
     try {
-      const payload = buildPayload({
+      const cleanLineItems = items
+        .filter((i) => i.description.trim())
+        .map((i) => ({
+          description: i.description.trim(),
+          quantity: Math.max(1, Number(i.quantity) || 1),
+          unit_price: Math.max(0, Number(i.unit_price) || 0),
+        }));
+
+      const emailValue = (billingEmail || client.email).trim();
+      const res = await backendApi.createInvoice({
+        invoice_id: isEditingDraft ? editingInvoice?.invoice_id : undefined,
         idempotency_key: idem,
-        invoice_number: nextFinalId,
-        sender: normalizeSenderDetails(sender),
-        client,
-        line_items: items.filter((i) => i.description.trim()),
-        currency,
-        tax_rate: taxRate,
-        discount,
-        due_days: dueDays,
-        issue_date: issueDateStr,
-        due_date: dueDateStr,
-        project_context: context,
-        billing_email: billingEmail,
-        billing_phone: billingPhone,
-        billing_address: billingAddress,
+        client: {
+          client_id: client.id,
+          name: client.name,
+          email: emailValue,
+          company: client.company,
+          phone: (billingPhone || client.phone).trim(),
+          address: (billingAddress || client.address).trim(),
+        },
+        invoice_meta: {
+          currency,
+          tax_rate: taxRate,
+          discount,
+          due_days: dueDays,
+          project_context: context.trim(),
+          document_type: sender.invoiceTitle || undefined,
+          issue_date: issueDateStr,
+          style: { ...style },
+        },
+        line_items: cleanLineItems,
       });
-      const res = await dispatchInvoice(payload, cfg);
-      if (!res.ok) {
-        setPhase("error");
-        setError(res.detail || res.message);
-        onResult({ ok: false, message: res.message, detail: res.detail });
-        window.setTimeout(() => setPhase("idle"), 2600);
-        return;
-      }
-      const invoice = buildInvoiceSnapshot("sent");
+
       const convertedFromDraftId = isEditingDraft ? editingInvoice?.id : undefined;
+      const summaryMessage =
+        res.status === "Sent"
+          ? `Invoice ${res.invoice_number} sent`
+          : res.status === "Pending Approval"
+            ? `Invoice ${res.invoice_number} queued for approval`
+            : `Invoice ${res.invoice_number} already processed`;
+      const summaryDetail =
+        res.status === "Sent"
+          ? res.pdf_drive_url
+            ? `Emailed & archived to Google Drive: ${res.pdf_drive_url}`
+            : res.grand_total_formatted
+              ? `Emailed ${res.grand_total_formatted} to ${emailValue}.`
+              : `Emailed to ${emailValue}.`
+          : res.status === "Pending Approval"
+            ? res.reason || `Risk level: ${res.risk_level ?? "medium"}. Approve & Send from the Ledger.`
+            : "Duplicate submission skipped safely.";
+
       setPhase("sent");
-      onResult({ ok: true, message: res.message, detail: res.detail, invoice, convertedFromDraftId });
+      onResult({
+        ok: true,
+        status: res.status,
+        message: summaryMessage,
+        detail: summaryDetail,
+        invoiceNumber: res.invoice_number,
+        invoiceId: res.invoice_id,
+        pdfDriveUrl: res.pdf_drive_url,
+        convertedFromDraftId,
+      });
       setIdem(uuid());
       window.setTimeout(() => {
         resetToBlank();
       }, 1800);
     } catch (err) {
+      if (err instanceof BackendApiError) {
+        if (err.isUnauthorized) {
+          const msg = "Your session expired. Please sign in again.";
+          setPhase("error");
+          setError(msg);
+          onResult({ ok: false, message: "Session expired", detail: msg, unauthorized: true });
+          window.setTimeout(() => setPhase("idle"), 2600);
+          return;
+        }
+        if (err.isGoogleNotConnected) {
+          const msg = "Google Gmail & Drive is not connected. Open Settings and click Connect Gmail & Drive.";
+          setPhase("error");
+          setError(msg);
+          onResult({ ok: false, message: "Connect Google first", detail: msg, googleNotConnected: true });
+          window.setTimeout(() => setPhase("idle"), 4000);
+          return;
+        }
+        setPhase("error");
+        setError(err.message);
+        onResult({ ok: false, message: "Send failed", detail: err.message });
+        window.setTimeout(() => setPhase("idle"), 3000);
+        return;
+      }
       const msg = err instanceof Error ? err.message : "Could not send invoice.";
       setPhase("error");
       setError(msg);
       onResult({ ok: false, message: "Send failed", detail: msg });
-      window.setTimeout(() => setPhase("idle"), 2600);
+      window.setTimeout(() => setPhase("idle"), 3000);
     }
   }
 
@@ -1113,7 +1179,7 @@ export default function Builder({
                   className="flex h-11 flex-1 items-center justify-center gap-2 rounded-lg border border-hair bg-paper px-4 text-[13px] font-bold text-ink transition hover:border-ink hover:bg-white disabled:opacity-40"
                 >
                   <Send size={15} />
-                  Update &amp; Sync Webhook
+                  Update &amp; Resend
                 </button>
               ) : (
                 <button
@@ -1149,13 +1215,24 @@ export default function Builder({
                 onClick={onOpenSettings}
                 className="flex h-11 items-center justify-center gap-2 rounded-lg border border-hair bg-white px-4 text-[13px] font-bold text-mute transition hover:border-ink hover:text-ink"
               >
-                <Settings2 size={15} /> Webhook
+                <Settings2 size={15} /> Settings
               </button>
             </div>
           </div>
 
           {phase === "error" && (
-            <p className="mt-3 text-[12px] text-overdue">{error || "Request failed."}</p>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[12px] text-overdue">
+              <p>{error || "Request failed."}</p>
+              {error.toLowerCase().includes("connect gmail") && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="rounded-md border border-overdue bg-white px-2.5 py-1 text-[11.5px] font-bold text-overdue transition hover:bg-overdue hover:text-white"
+                >
+                  Open Settings
+                </button>
+              )}
+            </div>
           )}
         </section>
       </motion.form>

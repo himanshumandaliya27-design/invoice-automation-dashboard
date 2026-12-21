@@ -143,7 +143,12 @@ export async function fetchAllStudioData(user: User): Promise<WorkspaceData> {
   const [clientsRes, presetsRes, invoicesRes] = await Promise.all([
     supabase.from("clients").select("*").eq("owner_id", user.id).order("name", { ascending: true }).limit(200),
     supabase.from("presets").select("*").eq("owner_id", user.id).order("name", { ascending: true }).limit(200),
-    supabase.from("invoices").select("*").order("created_at", { ascending: false }).limit(250),
+    supabase
+      .from("invoices")
+      .select("*")
+      .eq("owner_id", user.id)
+      .order("created_at", { ascending: false })
+      .limit(250),
   ]);
 
   if (clientsRes.error) throw formatSupabaseError(clientsRes.error, "Loading clients");
@@ -163,7 +168,7 @@ export async function fetchAllStudioData(user: User): Promise<WorkspaceData> {
 export function subscribeStudioRealtime(uid: string, onChange: () => void): () => void {
   const channel = supabase
     .channel(`cutroom-live-${uid}`)
-    .on("postgres_changes", { event: "*", schema: "public", table: "invoices" }, () => onChange())
+    .on("postgres_changes", { event: "*", schema: "public", table: "invoices", filter: `owner_id=eq.${uid}` }, () => onChange())
     .on("postgres_changes", { event: "*", schema: "public", table: "clients", filter: `owner_id=eq.${uid}` }, () => onChange())
     .on("postgres_changes", { event: "*", schema: "public", table: "presets", filter: `owner_id=eq.${uid}` }, () => onChange())
     .on("postgres_changes", { event: "*", schema: "public", table: "studio_settings", filter: `owner_id=eq.${uid}` }, () => onChange())
@@ -385,7 +390,8 @@ export async function deleteInvoiceRow(invoiceNumber: string): Promise<void> {
 export async function clearAllStudioData(uid: string): Promise<void> {
   const invCountRes = await supabase
     .from("invoices")
-    .select("invoice_number", { count: "exact", head: true });
+    .select("invoice_number", { count: "exact", head: true })
+    .eq("owner_id", uid);
   if (invCountRes.error) throw formatSupabaseError(invCountRes.error, "Checking invoices");
 
   const totalInvoices = invCountRes.count ?? 0;
@@ -393,6 +399,7 @@ export async function clearAllStudioData(uid: string): Promise<void> {
     const { error: invErr, count: deletedInvCount } = await supabase
       .from("invoices")
       .delete({ count: "exact" })
+      .eq("owner_id", uid)
       .neq("invoice_number", "");
     if (invErr) throw formatSupabaseError(invErr, "Clearing invoices");
     if ((deletedInvCount ?? 0) < totalInvoices) {

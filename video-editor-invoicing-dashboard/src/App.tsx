@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  ExternalLink,
   FileDown,
   FilePenLine,
   FilePlus2,
@@ -24,7 +25,6 @@ import {
   DEFAULT_INVOICE_STYLE,
   DEFAULT_SENDER_DETAILS,
   cloneInvoiceAsNewDraftTemplate,
-  convertDraftToFinalInvoice,
   money,
   normalizeInvoiceStyle,
   normalizeSenderDetails,
@@ -47,7 +47,6 @@ import {
   STATUS_CONSTRAINT_FIX_SQL,
   checkSupabaseSchema,
   clearAllStudioData,
-  convertDraftToFinalRow,
   createClientRow,
   createInvoiceRow,
   createPresetRow,
@@ -69,14 +68,12 @@ import {
   updatePresetRow,
 } from "./lib/supabaseStore";
 import {
-  DEFAULT_WEBHOOK,
-  buildPayload,
-  dispatchInvoice,
-  sendWebhookTestPing,
-  useWebhookConfig,
-  uuid,
-  validateWebhookUrl,
-} from "./lib/store";
+  BackendApiError,
+  backendApi,
+  type GoogleConnectionStatus,
+  type StudioSettings,
+} from "./lib/backendApi";
+import { uuid } from "./lib/store";
 import AuthGate from "./components/AuthGate";
 import LegalPage from "./components/LegalPage";
 import SupabaseSetupCard from "./components/SupabaseSetupCard";
@@ -86,7 +83,8 @@ import ClientsTab from "./components/Clients";
 import InvoiceDocumentPreview from "./components/InvoiceDocumentPreview";
 import SenderDetailsEditor from "./components/SenderDetailsEditor";
 import InvoiceCustomizer from "./components/InvoiceCustomizer";
-import { Label, Modal, StatusPill, inputCls } from "./components/ui";
+import SettingsModal from "./components/SettingsModal";
+import { Modal, StatusPill } from "./components/ui";
 
 type Tab = "ledger" | "builder" | "clients";
 
@@ -111,7 +109,7 @@ export default function App() {
   const [defaultSender, setDefaultSender] = useState<SenderDetails>(DEFAULT_SENDER_DETAILS);
   const [paidPreviewStyles, setPaidPreviewStyles] = useState<Record<string, InvoiceStyle>>({});
   const [paidPreviewSenders, setPaidPreviewSenders] = useState<Record<string, SenderDetails>>({});
-  const [cfg, setCfg] = useWebhookConfig();
+  const [googleConnection, setGoogleConnection] = useState<GoogleConnectionStatus | null>(null);
 
   const [tab, setTab] = useState<Tab>("ledger");
   const [legalDoc, setLegalDoc] = useState<LegalDocKey | null>(() => parseLegalHash(window.location.hash));
@@ -127,9 +125,6 @@ export default function App() {
   const [clearAllOpen, setClearAllOpen] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [urlError, setUrlError] = useState<string | null>(null);
-  const [testingWebhook, setTestingWebhook] = useState(false);
-  const [webhookTestResult, setWebhookTestResult] = useState<{ ok: boolean; title: string; detail?: string } | null>(null);
   const [toast, setToast] = useState<{
     id: number;
     tone: "ok" | "err";
@@ -139,24 +134,64 @@ export default function App() {
   } | null>(null);
 
   const pendingClientWrites = useRef<Map<string, Promise<void>>>(new Map());
+  const lastAuthUidRef = useRef<string | null>(null);
   const userRef = useRef<User | null>(null);
   userRef.current = user;
 
   useEffect(() => {
-    let mounted = true;
-    void supabase.auth.getSession().then(({ data }) => {
-      if (!mounted) return;
-      setUser(data.session?.user ?? null);
-      setAuthReady(true);
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      const nextUser = session?.user ?? null;
-      if (event === "PASSWORD_RECOVERY") {
-        setPasswordRecoveryOpen(true);
+    const params = new URLSearchParams(window.location.search);
+    const googleParam = params.get("google");
+    if (window.location.pathname === "/settings" || googleParam) {
+      setSettingsOpen(true);
+      if (googleParam === "connected") {
+        setToast({
+          id: Date.now(),
+          tone: "ok",
+          title: "Google Gmail & Drive connected",
+          body: "Invoices can now be emailed and archived to Google Drive.",
+        });
+      } else if (googleParam === "denied") {
+        setToast({
+          id: Date.now(),
+          tone: "err",
+          title: "Google connection cancelled",
+          body: "Open Settings and click Connect Gmail & Drive whenever you are ready.",
+        });
+      } else if (googleParam === "missing_refresh_token") {
+        setToast({
+          id: Date.now(),
+          tone: "err",
+          title: "Google offline access missing",
+          body: "Reconnect Gmail & Drive and approve full access permissions.",
+        });
+      } else if (googleParam === "invalid_state") {
+        setToast({
+          id: Date.now(),
+          tone: "err",
+          title: "Google sign-in link expired",
+          body: "Please click Connect Gmail & Drive again.",
+        });
+      } else if (googleParam) {
+        setToast({
+          id: Date.now(),
+          tone: "err",
+          title: "Could not connect Google",
+          body: "Please check your Google OAuth configuration and retry.",
+        });
       }
+      window.history.replaceState({}, "", "/");
+    }
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    const applyUser = (nextUser: User | null) => {
+      const nextUid = nextUser?.id ?? null;
+      if (nextUid === lastAuthUidRef.current && nextUid !== null) {
+        setAuthReady(true);
+        return;
+      }
+      lastAuthUidRef.current = nextUid;
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
@@ -166,11 +201,34 @@ export default function App() {
         setNote("");
         setDefaultStyle(DEFAULT_INVOICE_STYLE);
         setDefaultSender(DEFAULT_SENDER_DETAILS);
+        setGoogleConnection(null);
         setEditingInvoiceId(null);
         setDuplicateTemplate(null);
         setBreakdown(null);
         setSchemaIssues(null);
       }
+    };
+
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      applyUser(data.session?.user ?? null);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!mounted) return;
+      if (event === "PASSWORD_RECOVERY") {
+        setPasswordRecoveryOpen(true);
+      }
+      if (event === "INITIAL_SESSION") {
+        // Deduplicate initial session event when getSession() already resolved the same user
+        if ((session?.user?.id ?? null) === lastAuthUidRef.current) {
+          setAuthReady(true);
+          return;
+        }
+      }
+      applyUser(session?.user ?? null);
     });
 
     return () => {
@@ -212,6 +270,39 @@ export default function App() {
     }
   }, [refreshFromSupabase]);
 
+  const applyBackendSettings = useCallback((s: StudioSettings) => {
+    setDefaultSender((prev) =>
+      normalizeSenderDetails({
+        ...prev,
+        name: s.display_name || prev.name,
+        email: s.email || prev.email,
+        address: s.address ?? prev.address,
+        invoiceTitle: s.default_document_type || prev.invoiceTitle,
+        accountHolderName: s.bank_account_holder ?? prev.accountHolderName,
+        accountNumber: s.bank_account_number ?? prev.accountNumber,
+        ifscCode: s.bank_ifsc_code ?? prev.ifscCode,
+        bankName: s.bank_name ?? prev.bankName,
+      }),
+    );
+    setDefaultStyle((prev) =>
+      normalizeInvoiceStyle({
+        ...prev,
+        accentColor:
+          typeof s.invoice_style?.accent_color === "string"
+            ? s.invoice_style.accent_color
+            : prev.accentColor,
+        footerNote:
+          typeof s.invoice_style?.footer_note === "string"
+            ? s.invoice_style.footer_note
+            : prev.footerNote,
+        brandTagline: s.tagline ?? prev.brandTagline,
+      }),
+    );
+    if (typeof s.note === "string") {
+      setNote(s.note);
+    }
+  }, []);
+
   useEffect(() => {
     if (!authReady || !uid) return;
     let active = true;
@@ -229,6 +320,16 @@ export default function App() {
         setSchemaIssues(null);
         await refreshFromSupabase();
         if (!active) return;
+        // Hydrate studio settings and Google connection status from same-origin backend API
+        void Promise.all([backendApi.getSettings(), backendApi.getGoogleStatus()])
+          .then(([settingsRes, googleStatus]) => {
+            if (!active) return;
+            applyBackendSettings(settingsRes.settings);
+            setGoogleConnection(googleStatus);
+          })
+          .catch(() => {
+            /* backend may be unavailable during offline local checks */
+          });
         unsubscribeRealtime = subscribeStudioRealtime(uid, () => {
           void refreshFromSupabase().catch(() => {
             /* transient realtime refresh error */
@@ -245,7 +346,7 @@ export default function App() {
       active = false;
       if (unsubscribeRealtime) unsubscribeRealtime();
     };
-  }, [authReady, uid, refreshFromSupabase]);
+  }, [authReady, uid, refreshFromSupabase, applyBackendSettings]);
 
   useEffect(() => {
     if (!toast) return;
@@ -337,15 +438,21 @@ export default function App() {
     );
   };
 
-  const scheduleWebhookSync = () => {
-    const safeRefresh = () => {
-      void refreshFromSupabase().catch(() => {
-        /* transient post-webhook refresh error */
-      });
-    };
-    window.setTimeout(safeRefresh, 3000);
-    window.setTimeout(safeRefresh, 8000);
-    window.setTimeout(safeRefresh, 15000);
+  const notifyBackendError = (title: string, err: unknown) => {
+    if (err instanceof BackendApiError) {
+      if (err.isUnauthorized) {
+        notify("err", "Session expired", "Please sign in again to continue.");
+        return;
+      }
+      if (err.isGoogleNotConnected) {
+        setSettingsOpen(true);
+        notify("err", "Connect Google first", "Click Connect Gmail & Drive in Settings, then try again.");
+        return;
+      }
+      notify("err", title, err.message);
+      return;
+    }
+    notify("err", title, formatErr(err));
   };
 
   /* ------------------------------------------------------------ mutations */
@@ -393,6 +500,19 @@ export default function App() {
     const clean = normalizeInvoiceStyle(style);
     setDefaultStyle(clean);
     void saveWorkspaceDefaultStyle(uid, clean)
+      .then(() =>
+        backendApi
+          .updateSettings({
+            tagline: clean.brandTagline,
+            invoice_style: {
+              accent_color: clean.accentColor,
+              footer_note: clean.footerNote,
+            },
+          })
+          .catch(() => {
+            /* keep local Supabase style save */
+          }),
+      )
       .then(() => notify("ok", "Default invoice style saved", "Applied automatically to new invoices."))
       .catch((err) => notify("err", "Could not save style", formatErr(err)));
   };
@@ -401,6 +521,22 @@ export default function App() {
     const clean = normalizeSenderDetails(sender);
     setDefaultSender(clean);
     void saveWorkspaceSenderProfile(uid, clean)
+      .then(() =>
+        backendApi
+          .updateSettings({
+            display_name: clean.name,
+            email: clean.email,
+            address: clean.address,
+            default_document_type: clean.invoiceTitle,
+            bank_account_holder: clean.accountHolderName,
+            bank_account_number: clean.accountNumber,
+            bank_ifsc_code: clean.ifscCode,
+            bank_name: clean.bankName,
+          })
+          .catch(() => {
+            /* keep local Supabase sender save */
+          }),
+      )
       .then(() => notify("ok", "Default user & bank details saved", "Applied automatically to new invoices."))
       .catch((err) => notify("err", "Could not save user details", formatErr(err)));
   };
@@ -491,46 +627,58 @@ export default function App() {
     notify("ok", `Duplicated ${inv.id}`, "Customize dates or line items and send.");
   };
 
-  const handleUpdateInvoice = async (updated: Invoice, notifyWebhook: boolean) => {
+  const handleUpdateInvoice = async (updated: Invoice, resendAfterUpdate: boolean) => {
     const client = clients.find((c) => c.id === updated.client_id);
     const waitClient = pendingClientWrites.current.get(updated.client_id) ?? Promise.resolve();
     try {
       await waitClient;
       await updateInvoiceRow(uid, updated, client);
-      if (notifyWebhook && client) {
-        const res = await dispatchInvoice(
-          buildPayload({
+      let backendNotice: string | null = null;
+      if (resendAfterUpdate && client) {
+        try {
+          const res = await backendApi.createInvoice({
             idempotency_key: `${updated.idempotency_key || updated.id}_upd_${Date.now()}`,
-            invoice_number: updated.id,
-            sender: updated.sender ?? defaultSender,
-            client,
-            line_items: updated.line_items,
-            currency: updated.currency,
-            tax_rate: updated.tax_rate,
-            discount: updated.discount,
-            due_days: updated.due_days,
-            issue_date: updated.created_at.slice(0, 10),
-            due_date: updated.due_date.slice(0, 10),
-            project_context: updated.project_context,
-            billing_email: updated.billing_email,
-            billing_phone: updated.billing_phone,
-            billing_address: updated.billing_address,
-          }),
-          cfg,
-        );
-        if (!res.ok) {
-          notify("err", `${updated.id} updated in Supabase, webhook failed`, res.detail || res.message);
+            client: {
+              client_id: client.id,
+              name: client.name,
+              email: (updated.billing_email || client.email).trim(),
+              company: client.company,
+              phone: (updated.billing_phone || client.phone).trim(),
+              address: (updated.billing_address || client.address).trim(),
+            },
+            invoice_meta: {
+              currency: updated.currency,
+              tax_rate: updated.tax_rate,
+              discount: updated.discount,
+              due_days: updated.due_days,
+              project_context: updated.project_context,
+              document_type: updated.sender?.invoiceTitle || undefined,
+              issue_date: updated.created_at.slice(0, 10),
+              style: updated.style ? { ...updated.style } : undefined,
+            },
+            line_items: updated.line_items.map((li) => ({
+              description: li.description,
+              quantity: Math.max(1, Number(li.quantity) || 1),
+              unit_price: Math.max(0, Number(li.unit_price) || 0),
+            })),
+          });
+          backendNotice =
+            res.status === "Sent"
+              ? `Updated & emailed as ${res.invoice_number}.`
+              : res.status === "Pending Approval"
+                ? `Updated & queued ${res.invoice_number} for approval.`
+                : `Saved changes for ${updated.id}.`;
+        } catch (err) {
+          notifyBackendError(`${updated.id} saved, but email resend failed`, err);
         }
       }
       await refreshFromSupabase();
       setEditingInvoiceId(null);
       setDuplicateTemplate(null);
       setHighlight(updated.id);
-      notify(
-        "ok",
-        `${updated.id} updated`,
-        notifyWebhook && !cfg.demo ? "Saved to Supabase and synced with n8n webhook." : "Saved changes to Supabase.",
-      );
+      if (!resendAfterUpdate || backendNotice) {
+        notify("ok", `${updated.id} updated`, backendNotice ?? "Saved changes to Supabase.");
+      }
       window.setTimeout(() => setHighlight(null), 7000);
     } catch (err) {
       notifyDbError(`Could not update ${updated.id}`, err);
@@ -611,52 +759,93 @@ export default function App() {
       notify("err", "Client missing", "Select a valid client before converting this draft.");
       return;
     }
-    const finalized = convertDraftToFinalInvoice(draft, invoices);
-    const res = await dispatchInvoice(
-      buildPayload({
-        idempotency_key: draft.idempotency_key || uuid(),
-        invoice_number: finalized.id,
-        sender: draft.sender ?? defaultSender,
-        client,
-        line_items: draft.line_items,
-        currency: draft.currency,
-        tax_rate: draft.tax_rate,
-        discount: draft.discount,
-        due_days: finalized.due_days,
-        issue_date: finalized.created_at.slice(0, 10),
-        due_date: finalized.due_date.slice(0, 10),
-        project_context: draft.project_context,
-        billing_email: draft.billing_email,
-        billing_phone: draft.billing_phone,
-        billing_address: draft.billing_address,
-      }),
-      cfg,
-    );
-    if (!res.ok) {
-      notify("err", res.message, res.detail);
-      return;
-    }
     try {
-      if (cfg.demo) {
-        await convertDraftToFinalRow(uid, draft.id, finalized, client);
-      } else {
-        await deleteDraftRow(uid, draft.id);
-        scheduleWebhookSync();
-      }
+      const res = await backendApi.createInvoice({
+        invoice_id: draft.invoice_id,
+        idempotency_key: draft.idempotency_key || uuid(),
+        client: {
+          client_id: client.id,
+          name: client.name,
+          email: (draft.billing_email || client.email).trim(),
+          company: client.company,
+          phone: (draft.billing_phone || client.phone).trim(),
+          address: (draft.billing_address || client.address).trim(),
+        },
+        invoice_meta: {
+          currency: draft.currency,
+          tax_rate: draft.tax_rate,
+          discount: draft.discount,
+          due_days: draft.due_days,
+          project_context: draft.project_context,
+          document_type: draft.sender?.invoiceTitle || undefined,
+          issue_date: draft.created_at.slice(0, 10),
+          style: draft.style ? { ...draft.style } : undefined,
+        },
+        line_items: draft.line_items.map((li) => ({
+          description: li.description,
+          quantity: Math.max(1, Number(li.quantity) || 1),
+          unit_price: Math.max(0, Number(li.unit_price) || 0),
+        })),
+      });
+
       await refreshFromSupabase();
       if (editingInvoiceId === draft.id) setEditingInvoiceId(null);
       if (breakdown?.id === draft.id) setBreakdown(null);
-      setHighlight(finalized.id);
+      setHighlight(res.invoice_number);
       notify(
         "ok",
-        cfg.demo ? `${draft.id} converted to ${finalized.id}` : `${draft.id} sent to n8n workflow`,
-        cfg.demo
-          ? "Final invoice recorded in Supabase invoices table."
-          : "n8n is writing the final invoice directly into your shared Supabase database.",
+        res.status === "Sent"
+          ? `${draft.id} sent as ${res.invoice_number}`
+          : res.status === "Pending Approval"
+            ? `${draft.id} queued for approval (${res.invoice_number})`
+            : `${res.invoice_number} already processed`,
+        res.status === "Sent"
+          ? res.pdf_drive_url
+            ? `Emailed & saved to Drive: ${res.pdf_drive_url}`
+            : "Emailed to client via Gmail."
+          : res.reason || "Approve & Send from the Ledger.",
       );
       window.setTimeout(() => setHighlight(null), 7000);
     } catch (err) {
-      notifyDbError("Could not convert draft", err);
+      notifyBackendError("Could not finalize draft", err);
+    }
+  };
+
+  const handleApproveInvoice = async (inv: Invoice) => {
+    if (!inv.invoice_id) {
+      notify("err", "Missing invoice ID", `Cannot approve ${inv.id} without a backend UUID.`);
+      return;
+    }
+    try {
+      const res = await backendApi.approveInvoice(inv.invoice_id);
+      await refreshFromSupabase();
+      if (breakdown?.id === inv.id) setBreakdown(null);
+      setHighlight(res.invoice_number);
+      notify(
+        "ok",
+        `${res.invoice_number} approved & sent`,
+        res.pdf_drive_url
+          ? `Drive PDF: ${res.pdf_drive_url}`
+          : `Emailed ${res.grand_total_formatted} via Gmail.`,
+      );
+      window.setTimeout(() => setHighlight(null), 7000);
+    } catch (err) {
+      notifyBackendError(`Could not approve ${inv.id}`, err);
+    }
+  };
+
+  const handleRejectInvoice = async (inv: Invoice) => {
+    if (!inv.invoice_id) {
+      notify("err", "Missing invoice ID", `Cannot decline ${inv.id} without a backend UUID.`);
+      return;
+    }
+    try {
+      const res = await backendApi.rejectInvoice(inv.invoice_id);
+      await refreshFromSupabase();
+      if (breakdown?.id === inv.id) setBreakdown(null);
+      notify("ok", `${res.invoice_number} declined`, "Marked as declined and no email was sent.");
+    } catch (err) {
+      notifyBackendError(`Could not decline ${inv.id}`, err);
     }
   };
 
@@ -676,78 +865,79 @@ export default function App() {
       notify("err", "Client missing", "This invoice references a deleted client.");
       return;
     }
-    const res = await dispatchInvoice(
-      buildPayload({
-        idempotency_key: inv.idempotency_key || uuid(),
-        invoice_number: inv.id,
-        sender: inv.sender ?? defaultSender,
-        client,
-        line_items: inv.line_items,
-        currency: inv.currency,
-        tax_rate: inv.tax_rate,
-        discount: inv.discount,
-        due_days: inv.due_days,
-        issue_date: inv.created_at.slice(0, 10),
-        due_date: inv.due_date.slice(0, 10),
-        project_context: inv.project_context,
-        billing_email: inv.billing_email,
-        billing_phone: inv.billing_phone,
-        billing_address: inv.billing_address,
-      }),
-      cfg,
-    );
-    if (res.ok) notify("ok", `${inv.id} dispatched`, res.detail || res.message);
-    else notify("err", res.message, res.detail);
+    try {
+      const res = await backendApi.createInvoice({
+        idempotency_key: `${inv.idempotency_key || inv.id}_resend_${Date.now()}`,
+        client: {
+          client_id: client.id,
+          name: client.name,
+          email: (inv.billing_email || client.email).trim(),
+          company: client.company,
+          phone: (inv.billing_phone || client.phone).trim(),
+          address: (inv.billing_address || client.address).trim(),
+        },
+        invoice_meta: {
+          currency: inv.currency,
+          tax_rate: inv.tax_rate,
+          discount: inv.discount,
+          due_days: inv.due_days,
+          project_context: inv.project_context,
+          document_type: inv.sender?.invoiceTitle || undefined,
+          issue_date: inv.created_at.slice(0, 10),
+          style: inv.style ? { ...inv.style } : undefined,
+        },
+        line_items: inv.line_items.map((li) => ({
+          description: li.description,
+          quantity: Math.max(1, Number(li.quantity) || 1),
+          unit_price: Math.max(0, Number(li.unit_price) || 0),
+        })),
+      });
+      await refreshFromSupabase();
+      setHighlight(res.invoice_number);
+      notify(
+        "ok",
+        res.status === "Sent"
+          ? `${res.invoice_number} resent`
+          : res.status === "Pending Approval"
+            ? `${res.invoice_number} queued for approval`
+            : `${res.invoice_number} already processed`,
+        res.pdf_drive_url || res.reason || "Processed by backend API.",
+      );
+      window.setTimeout(() => setHighlight(null), 7000);
+    } catch (err) {
+      notifyBackendError(`Could not resend ${inv.id}`, err);
+    }
   };
 
   const handleBuilderResult = (r: {
     ok: boolean;
+    status?: "Sent" | "Pending Approval" | "duplicate";
     message: string;
     detail?: string;
-    invoice?: Invoice;
+    invoiceNumber?: string;
+    invoiceId?: string;
+    pdfDriveUrl?: string | null;
     convertedFromDraftId?: string;
+    googleNotConnected?: boolean;
+    unauthorized?: boolean;
   }) => {
-    if (r.ok && r.invoice) {
-      const inv = r.invoice;
-      const client = clients.find((c) => c.id === inv.client_id);
-      const waitClient = pendingClientWrites.current.get(inv.client_id) ?? Promise.resolve();
-
-      const persistOp = () => {
-        if (!cfg.demo) {
-          if (r.convertedFromDraftId) {
-            return deleteDraftRow(uid, r.convertedFromDraftId);
-          }
-          return Promise.resolve();
-        }
-        return r.convertedFromDraftId
-          ? convertDraftToFinalRow(uid, r.convertedFromDraftId, inv, client)
-          : createInvoiceRow(uid, inv, client);
-      };
-
-      void waitClient
-        .then(() => persistOp())
-        .then(() => refreshFromSupabase())
+    if (r.ok) {
+      void refreshFromSupabase()
         .then(() => {
           if (r.convertedFromDraftId) setEditingInvoiceId(null);
           setDuplicateTemplate(null);
-          if (!cfg.demo) {
-            scheduleWebhookSync();
+          if (r.invoiceNumber) {
+            setHighlight(r.invoiceNumber);
           }
-          setHighlight(inv.id);
-          notify(
-            "ok",
-            !cfg.demo
-              ? "Dispatched to n8n workflow"
-              : r.convertedFromDraftId
-                ? `${r.convertedFromDraftId} converted to ${inv.id}`
-                : `${inv.id} saved to Supabase`,
-            !cfg.demo ? "n8n will insert the final row into your shared Supabase database." : r.detail || r.message,
-          );
-          window.setTimeout(() => setTab("ledger"), 1200);
+          notify("ok", r.message, r.detail);
+          window.setTimeout(() => setTab("ledger"), 1000);
           window.setTimeout(() => setHighlight(null), 7000);
         })
-        .catch((err) => notifyDbError("Could not save invoice", err));
+        .catch((err) => notifyDbError("Could not refresh ledger", err));
     } else {
+      if (r.googleNotConnected) {
+        setSettingsOpen(true);
+      }
       notify("err", r.message, r.detail);
     }
   };
@@ -879,12 +1069,13 @@ export default function App() {
             CUT/ROOM
           </span>
           <button
-            onClick={() => {
-              setUrlError(null);
-              setSettingsOpen(true);
-            }}
-            title="Workspace & Webhook settings"
-            aria-label="Workspace & Webhook settings"
+            onClick={() => setSettingsOpen(true)}
+            title={
+              googleConnection?.connected
+                ? `Studio & Google settings (${googleConnection.googleEmail ?? "connected"})`
+                : "Studio & Google settings"
+            }
+            aria-label="Studio & Google settings"
             className="flex h-11 w-11 items-center justify-center rounded-xl border border-hair text-mute transition hover:border-ink hover:text-ink"
           >
             <Settings2 size={18} />
@@ -958,6 +1149,8 @@ export default function App() {
                   onResend={(i) => void resend(i)}
                   onEditInvoice={handleEditInvoice}
                   onConvertDraft={(d) => void handleConvertDraft(d)}
+                  onApproveInvoice={(i) => void handleApproveInvoice(i)}
+                  onRejectInvoice={(i) => void handleRejectInvoice(i)}
                   onDeleteInvoice={(inv) => setDeleteTarget(inv)}
                   onClearAllData={() => setClearAllOpen(true)}
                 />
@@ -967,7 +1160,6 @@ export default function App() {
                   clients={clients}
                   presets={presets}
                   invoices={invoices}
-                  cfg={cfg}
                   defaultStyle={defaultStyle}
                   defaultSender={defaultSender}
                   editingInvoice={editingInvoice}
@@ -984,10 +1176,7 @@ export default function App() {
                   onAddClient={addClient}
                   onResult={handleBuilderResult}
                   onDownloadDraftPdf={handleDownloadPdf}
-                  onOpenSettings={() => {
-                    setUrlError(null);
-                    setSettingsOpen(true);
-                  }}
+                  onOpenSettings={() => setSettingsOpen(true)}
                   onCancel={() => {
                     setEditingInvoiceId(null);
                     setDuplicateTemplate(null);
@@ -1065,10 +1254,7 @@ export default function App() {
           );
         })}
         <button
-          onClick={() => {
-            setUrlError(null);
-            setSettingsOpen(true);
-          }}
+          onClick={() => setSettingsOpen(true)}
           className="relative flex flex-1 flex-col items-center gap-1 py-2.5 text-[11px] font-bold text-mute"
         >
           <Settings2 size={18} />
@@ -1115,6 +1301,8 @@ export default function App() {
             onEditInvoice={() => handleEditInvoice(liveBreakdown)}
             onDuplicate={() => handleDuplicateInvoice(liveBreakdown)}
             onConvertDraft={() => void handleConvertDraft(liveBreakdown)}
+            onApproveInvoice={() => void handleApproveInvoice(liveBreakdown)}
+            onRejectInvoice={() => void handleRejectInvoice(liveBreakdown)}
             onDeleteInvoice={() => {
               setBreakdown(null);
               setDeleteTarget(liveBreakdown);
@@ -1128,172 +1316,14 @@ export default function App() {
       </Modal>
 
       {/* --------------------------------------------------------- settings */}
-      <Modal
+      <SettingsModal
         open={settingsOpen}
-        onClose={() => {
-          setWebhookTestResult(null);
-          setSettingsOpen(false);
-        }}
-        kicker="Outbound automation"
-        title="Webhook Settings"
-      >
-        <div className="space-y-4">
-          <label className="block">
-            <Label hint="n8n Production or Test URL">Webhook URL</Label>
-            <input
-              className={`${inputCls} font-mono text-[13px]`}
-              placeholder="http://localhost:5678/webhook/v1/invoice/create"
-              value={cfg.url}
-              onChange={(e) => {
-                const nextUrl = e.target.value;
-                setUrlError(null);
-                setWebhookTestResult(null);
-                const autoLive = nextUrl.trim() !== "" && validateWebhookUrl(nextUrl).valid;
-                setCfg({
-                  ...cfg,
-                  url: nextUrl,
-                  demo: nextUrl.trim() === "" ? true : autoLive ? false : cfg.demo,
-                });
-              }}
-            />
-            {urlError ? (
-              <p className="mt-1.5 text-[12px] text-overdue">{urlError}</p>
-            ) : (
-              <p className="mt-1.5 text-[11.5px] text-mute">
-                Supports n8n Cloud (<span className="font-mono">https://…/webhook/v1/invoice/create</span>) and local self-hosted n8n (<span className="font-mono">http://localhost:5678/webhook-test/v1/invoice/create</span>).
-              </p>
-            )}
-          </label>
-          <label className="block">
-            <Label hint="x-api-key · session only">Webhook token (optional)</Label>
-            <input
-              type="password"
-              autoComplete="off"
-              className={`${inputCls} font-mono text-[13px]`}
-              placeholder="Held in memory for this session only"
-              value={cfg.api_key}
-              onChange={(e) => setCfg({ ...cfg, api_key: e.target.value })}
-            />
-          </label>
-
-          <button
-            type="button"
-            onClick={() => {
-              const nextDemo = !cfg.demo;
-              if (!nextDemo) {
-                const check = validateWebhookUrl(cfg.url);
-                if (!check.valid) {
-                  setUrlError(check.reason ?? "Enter a valid webhook URL before turning off Demo mode.");
-                  return;
-                }
-              }
-              setUrlError(null);
-              setCfg({ ...cfg, demo: nextDemo });
-            }}
-            className="flex w-full items-center justify-between rounded-lg border border-hair bg-paper/70 px-4 py-3 text-left transition hover:border-ink"
-          >
-            <span>
-              <span className="block text-[13px] font-bold">
-                {cfg.demo ? "Demo webhook mode (ON)" : "Live n8n webhook (ACTIVE)"}
-              </span>
-              <span className="block text-[12px] text-mute">
-                {cfg.demo
-                  ? "Invoices save directly to Supabase without calling n8n."
-                  : "Invoices POST directly to your n8n webhook URL above."}
-              </span>
-            </span>
-            <span className={`relative h-6 w-11 shrink-0 rounded-full transition ${cfg.demo ? "bg-ink" : "bg-paid"}`}>
-              <motion.span layout transition={{ type: "spring", stiffness: 500, damping: 34 }} className={`absolute top-1 h-4 w-4 rounded-full bg-white ${cfg.demo ? "left-6" : "left-1"}`} />
-            </span>
-          </button>
-
-          {webhookTestResult && (
-            <div
-              role="status"
-              className={`rounded-lg border px-3.5 py-2.5 text-[12px] ${
-                webhookTestResult.ok
-                  ? "border-paid/30 bg-paidsoft text-paid"
-                  : "border-overdue/30 bg-overduesoft text-overdue"
-              }`}
-            >
-              <p className="font-bold">{webhookTestResult.title}</p>
-              {webhookTestResult.detail && (
-                <p className="mt-1 break-words font-mono text-[11px] opacity-90">{webhookTestResult.detail}</p>
-              )}
-            </div>
-          )}
-
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={testingWebhook || !cfg.url.trim()}
-              onClick={async () => {
-                const check = validateWebhookUrl(cfg.url);
-                if (!check.valid) {
-                  setUrlError(check.reason ?? "Invalid webhook URL");
-                  return;
-                }
-                setUrlError(null);
-                setTestingWebhook(true);
-                setWebhookTestResult(null);
-                try {
-                  const res = await sendWebhookTestPing(cfg.url, cfg.api_key);
-                  setWebhookTestResult({ ok: res.ok, title: res.message, detail: res.detail });
-                } finally {
-                  setTestingWebhook(false);
-                }
-              }}
-              className="rounded-md border border-ink px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:bg-paper disabled:opacity-40"
-            >
-              {testingWebhook ? "Testing…" : "Test Webhook"}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (!cfg.demo || cfg.url.trim() !== "") {
-                  const check = validateWebhookUrl(cfg.url);
-                  if (!check.valid) {
-                    setUrlError(check.reason ?? "Invalid webhook URL");
-                    return;
-                  }
-                }
-                setWebhookTestResult(null);
-                setSettingsOpen(false);
-              }}
-              className="flex-1 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white"
-            >
-              Save settings
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setUrlError(null);
-                setWebhookTestResult(null);
-                setCfg(DEFAULT_WEBHOOK);
-              }}
-              className="rounded-md border border-hair px-4 py-2.5 text-[13px] font-bold text-mute"
-            >
-              Reset
-            </button>
-          </div>
-
-          <div className="border-t border-hair pt-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-overdue/25 bg-overduesoft/50 px-4 py-3">
-              <div>
-                <p className="text-[12.5px] font-bold text-overdue">Clear Workspace Data</p>
-                <p className="text-[11.5px] text-mute">Remove all invoices, clients, presets, and notes cleanly.</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setClearAllOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-overdue bg-white px-3 py-1.5 text-[12px] font-bold text-overdue transition hover:bg-overdue hover:text-white"
-              >
-                <Trash2 size={13} /> Clear All Data
-              </button>
-            </div>
-          </div>
-        </div>
-      </Modal>
+        onClose={() => setSettingsOpen(false)}
+        onSettingsSaved={applyBackendSettings}
+        onGoogleStatusChange={setGoogleConnection}
+        onNotify={notify}
+        onOpenClearAll={() => setClearAllOpen(true)}
+      />
 
       {/* --------------------------------------------- delete invoice confirm */}
       <Modal
@@ -1430,6 +1460,8 @@ function Breakdown({
   onEditInvoice,
   onDuplicate,
   onConvertDraft,
+  onApproveInvoice,
+  onRejectInvoice,
   onDeleteInvoice,
   onMarkPaid,
 }: {
@@ -1446,6 +1478,8 @@ function Breakdown({
   onEditInvoice: () => void;
   onDuplicate: () => void;
   onConvertDraft: () => void;
+  onApproveInvoice: () => void;
+  onRejectInvoice: () => void;
   onDeleteInvoice: () => void;
   onMarkPaid: (id: string) => void;
 }) {
@@ -1456,9 +1490,21 @@ function Breakdown({
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <StatusPill status={inv.status} />
-        <span className="font-mono text-[11px] text-mute">{inv.currency}</span>
+        <div className="flex items-center gap-3">
+          {inv.pdf_drive_url && (
+            <a
+              href={inv.pdf_drive_url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 rounded-md border border-hair bg-paper px-2 py-1 font-mono text-[10.5px] font-bold text-ink transition hover:border-ink"
+            >
+              <ExternalLink size={11} /> Drive PDF
+            </a>
+          )}
+          <span className="font-mono text-[11px] text-mute">{inv.currency}</span>
+        </div>
       </div>
 
       <InvoiceDocumentPreview
@@ -1567,51 +1613,71 @@ function Breakdown({
           </button>
         </div>
       ) : (
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={onDownloadPdf}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white transition hover:bg-black"
-          >
-            <FileDown size={15} /> Download PDF
-          </button>
-          <button
-            type="button"
-            disabled={inv.status === "paid"}
-            onClick={onEditInvoice}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink disabled:opacity-40"
-          >
-            <FilePenLine size={15} /> Update
-          </button>
-          <button
-            type="button"
-            onClick={onDuplicate}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
-          >
-            <Copy size={15} /> Duplicate
-          </button>
-          <button
-            type="button"
-            onClick={onResend}
-            className="rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
-          >
-            Resend
-          </button>
-          <button
-            type="button"
-            onClick={() => onMarkPaid(inv.id)}
-            disabled={inv.status === "paid"}
-            className="rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-mute transition hover:text-ink disabled:opacity-40"
-          >
-            Mark paid
-          </button>
-          <button
-            type="button"
-            onClick={onDeleteInvoice}
-            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-overdue transition hover:border-overdue"
-          >
-            <Trash2 size={15} /> Delete
-          </button>
+        <div className="space-y-2">
+          {inv.status === "pending" && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={onApproveInvoice}
+                className="inline-flex flex-1 items-center justify-center gap-2 rounded-md bg-paid px-4 py-2.5 text-[13px] font-bold text-white transition hover:opacity-90"
+              >
+                <Check size={15} /> Approve &amp; Send
+              </button>
+              <button
+                type="button"
+                onClick={onRejectInvoice}
+                className="inline-flex items-center justify-center gap-1.5 rounded-md border border-overdue/40 bg-overduesoft px-4 py-2.5 text-[13px] font-bold text-overdue transition hover:border-overdue"
+              >
+                <X size={15} /> Decline
+              </button>
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={onDownloadPdf}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-md bg-ink px-4 py-2.5 text-[13px] font-bold text-white transition hover:bg-black"
+            >
+              <FileDown size={15} /> Download PDF
+            </button>
+            <button
+              type="button"
+              disabled={inv.status === "paid"}
+              onClick={onEditInvoice}
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink disabled:opacity-40"
+            >
+              <FilePenLine size={15} /> Update
+            </button>
+            <button
+              type="button"
+              onClick={onDuplicate}
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
+            >
+              <Copy size={15} /> Duplicate
+            </button>
+            <button
+              type="button"
+              onClick={onResend}
+              className="rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-ink transition hover:border-ink"
+            >
+              Resend
+            </button>
+            <button
+              type="button"
+              onClick={() => onMarkPaid(inv.id)}
+              disabled={inv.status === "paid"}
+              className="rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-mute transition hover:text-ink disabled:opacity-40"
+            >
+              Mark paid
+            </button>
+            <button
+              type="button"
+              onClick={onDeleteInvoice}
+              className="inline-flex items-center justify-center gap-1.5 rounded-md border border-hair px-3.5 py-2.5 text-[13px] font-bold text-overdue transition hover:border-overdue"
+            >
+              <Trash2 size={15} /> Delete
+            </button>
+          </div>
         </div>
       )}
     </div>

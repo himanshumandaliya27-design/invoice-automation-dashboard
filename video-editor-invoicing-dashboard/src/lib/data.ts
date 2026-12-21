@@ -187,6 +187,8 @@ export interface LineItem {
 
 export interface Invoice {
   id: string;
+  invoice_id?: string;
+  pdf_drive_url?: string;
   client_id: string;
   project_context: string;
   currency: Currency;
