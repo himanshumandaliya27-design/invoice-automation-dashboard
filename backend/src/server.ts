@@ -36,25 +36,35 @@ app.use(
 );
 
 const allowedOrigins = new Set(env.CORS_ALLOWED_ORIGINS);
-app.use(
-  cors({
-    origin(origin, callback) {
-      // Allow same-origin / non-browser requests (health checks, Railway cron, server-to-server)
-      if (!origin) {
-        callback(null, true);
-        return;
-      }
-      if (allowedOrigins.has(origin) || origin === env.BACKEND_URL || origin === env.FRONTEND_URL) {
-        callback(null, true);
-        return;
-      }
-      callback(new HttpError(403, 'CORS_ORIGIN_DENIED', `Origin "${origin}" is not allowed.`));
-    },
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-cron-secret'],
-    credentials: false,
-  })
-);
+const PUBLIC_APPROVAL_PATH_RE = /^\/api\/v1\/invoices\/[^/]+\/approval\/?$/;
+
+const strictCors = cors({
+  origin(origin, callback) {
+    // Allow same-origin / non-browser requests (health checks, Railway cron, server-to-server)
+    if (!origin) {
+      callback(null, true);
+      return;
+    }
+    if (allowedOrigins.has(origin) || origin === env.BACKEND_URL || origin === env.FRONTEND_URL) {
+      callback(null, true);
+      return;
+    }
+    callback(new HttpError(403, 'CORS_ORIGIN_DENIED', `Origin "${origin}" is not allowed.`));
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-cron-secret'],
+  credentials: false,
+});
+
+app.use((req, res, next) => {
+  // Email clients and sandboxed webviews can send Origin: "null" on signed-token approval
+  // link navigations and HTML form POSTs. Exempt only that public endpoint from strict rejection.
+  if (PUBLIC_APPROVAL_PATH_RE.test(req.path) && req.headers.origin === 'null') {
+    next();
+    return;
+  }
+  strictCors(req, res, next);
+});
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false, limit: '200kb' }));

@@ -314,6 +314,20 @@ invoicesRouter.post('/:id/approval', async (req, res) => {
   }
 
   const invoice = invoiceRow as InvoiceRow;
+  if (invoice.status !== 'Pending Approval') {
+    res
+      .status(200)
+      .type('html')
+      .send(
+        renderApprovalPage({
+          title: 'Already Processed',
+          heading: `Invoice ${invoice.invoice_number} is already ${invoice.status}`,
+          message: 'No further action is required.',
+        })
+      );
+    return;
+  }
+
   if (actionRaw === 'reject') {
     await rejectInvoice(invoice, 'email');
     res
