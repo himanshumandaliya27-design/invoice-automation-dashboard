@@ -179,7 +179,14 @@ export default function App() {
           body: "Please check your Google OAuth configuration and retry.",
         });
       }
-      window.history.replaceState({}, "", "/");
+      params.delete("google");
+      const nextSearch = params.toString();
+      const nextPath = window.location.pathname === "/settings" ? "/" : window.location.pathname;
+      window.history.replaceState(
+        {},
+        "",
+        `${nextPath}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`,
+      );
     }
   }, []);
 
@@ -1177,6 +1184,7 @@ export default function App() {
                   onResult={handleBuilderResult}
                   onDownloadDraftPdf={handleDownloadPdf}
                   onOpenSettings={() => setSettingsOpen(true)}
+                  googleConnected={googleConnection?.connected ?? null}
                   onCancel={() => {
                     setEditingInvoiceId(null);
                     setDuplicateTemplate(null);

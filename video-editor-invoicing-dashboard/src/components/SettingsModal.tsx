@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
+  AlertCircle,
   CheckCircle2,
   FolderOpen,
   Landmark,
   Link2,
   Loader2,
+  RefreshCw,
   Save,
   Trash2,
   Unlink,
@@ -35,6 +37,16 @@ const TEMPLATE_MODES: { key: TemplateMode; label: string; hint: string }[] = [
   { key: "blank", label: "Blank", hint: "No bank block" },
 ];
 
+function formatApiError(err: unknown, fallback: string): string {
+  if (err instanceof BackendApiError) {
+    if (err.isUnauthorized) {
+      return `401 Unauthorized: ${err.message || "Your session expired. Please sign in again."}`;
+    }
+    return `${err.status}: ${err.message || fallback}`;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
 export default function SettingsModal({
   open,
   onClose,
@@ -47,13 +59,9 @@ export default function SettingsModal({
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [googleStatus, setGoogleStatus] = useState<GoogleConnectionStatus>({
-    connected: false,
-    googleEmail: null,
-    gdriveFolderId: null,
-    gdriveFolderName: null,
-    connectedAt: null,
-  });
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [googleError, setGoogleError] = useState<string | null>(null);
+  const [googleStatus, setGoogleStatus] = useState<GoogleConnectionStatus | null>(null);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [folderIdDraft, setFolderIdDraft] = useState("");
   const [savingFolder, setSavingFolder] = useState(false);
@@ -80,83 +88,82 @@ export default function SettingsModal({
   const [approvalThreshold, setApprovalThreshold] = useState("");
   const [dunningEnabled, setDunningEnabled] = useState(true);
 
-  useEffect(() => {
-    if (!open) return;
-    let active = true;
+  const fetchGoogleStatus = useCallback(async () => {
+    setGoogleLoading(true);
+    setGoogleError(null);
+    try {
+      const statusRes = await backendApi.getGoogleStatus();
+      setGoogleStatus(statusRes);
+      setFolderIdDraft(statusRes.gdriveFolderId || "");
+      onGoogleStatusChange(statusRes);
+    } catch (err) {
+      setGoogleError(formatApiError(err, "Could not check Google Gmail & Drive connection."));
+    } finally {
+      setGoogleLoading(false);
+    }
+  }, [onGoogleStatusChange]);
+
+  const fetchStudioSettings = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
+    try {
+      const settingsRes = await backendApi.getSettings();
+      const s = settingsRes.settings;
+      setDisplayName(s.display_name || "");
+      setEmail(s.email || "");
+      setAddress(s.address || "");
+      setTagline(s.tagline || "");
+      setPaymentInstructions(s.payment_instructions || s.note || "");
 
-    void Promise.all([backendApi.getSettings(), backendApi.getGoogleStatus()])
-      .then(([settingsRes, statusRes]) => {
-        if (!active) return;
-        const s = settingsRes.settings;
-        setDisplayName(s.display_name || "");
-        setEmail(s.email || "");
-        setAddress(s.address || "");
-        setTagline(s.tagline || "");
-        setPaymentInstructions(s.payment_instructions || s.note || "");
+      const rawMode = s.invoice_style?.template_mode;
+      setTemplateMode(
+        rawMode === "minimalist" || rawMode === "blank" || rawMode === "bank_proforma"
+          ? rawMode
+          : "bank_proforma",
+      );
+      setShowBankDetails(s.invoice_style?.show_bank_details !== false);
 
-        const rawMode = s.invoice_style?.template_mode;
-        setTemplateMode(
-          rawMode === "minimalist" || rawMode === "blank" || rawMode === "bank_proforma"
-            ? rawMode
-            : "bank_proforma",
-        );
-        setShowBankDetails(s.invoice_style?.show_bank_details !== false);
+      setBankHolder(s.bank_account_holder || "");
+      setBankAccount(s.bank_account_number || "");
+      setBankIfsc(s.bank_ifsc_code || "");
+      setBankName(s.bank_name || "");
+      setBankBranch(s.bank_branch || "");
 
-        setBankHolder(s.bank_account_holder || "");
-        setBankAccount(s.bank_account_number || "");
-        setBankIfsc(s.bank_ifsc_code || "");
-        setBankName(s.bank_name || "");
-        setBankBranch(s.bank_branch || "");
+      setInvoicePrefix(s.invoice_prefix || "INV");
+      setNumberingMode(s.numbering_mode === "calendar_year" ? "calendar_year" : "indian_fy");
+      const cur = (s.default_currency || "INR").toUpperCase();
+      setDefaultCurrency(
+        cur === "USD" || cur === "EUR" || cur === "GBP" ? cur : "INR",
+      );
+      setDefaultDocType(s.default_document_type || "Proforma Invoice");
+      setApprovalThreshold(
+        s.approval_threshold !== null && s.approval_threshold !== undefined
+          ? String(s.approval_threshold)
+          : "",
+      );
+      setDunningEnabled(s.dunning_enabled !== false);
+    } catch (err) {
+      setLoadError(formatApiError(err, "Could not load settings from server."));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-        setInvoicePrefix(s.invoice_prefix || "INV");
-        setNumberingMode(s.numbering_mode === "calendar_year" ? "calendar_year" : "indian_fy");
-        const cur = (s.default_currency || "INR").toUpperCase();
-        setDefaultCurrency(
-          cur === "USD" || cur === "EUR" || cur === "GBP" ? cur : "INR",
-        );
-        setDefaultDocType(s.default_document_type || "Proforma Invoice");
-        setApprovalThreshold(
-          s.approval_threshold !== null && s.approval_threshold !== undefined
-            ? String(s.approval_threshold)
-            : "",
-        );
-        setDunningEnabled(s.dunning_enabled !== false);
-
-        const g = statusRes ?? settingsRes.googleConnection;
-        setGoogleStatus(g);
-        setFolderIdDraft(g.gdriveFolderId || "");
-        onGoogleStatusChange(g);
-      })
-      .catch((err) => {
-        if (!active) return;
-        const msg =
-          err instanceof BackendApiError
-            ? err.isUnauthorized
-              ? "Your session expired. Please sign in again."
-              : err.message
-            : err instanceof Error
-              ? err.message
-              : "Could not load settings from server.";
-        setLoadError(msg);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [open, onGoogleStatusChange]);
+  useEffect(() => {
+    if (!open) return;
+    void fetchGoogleStatus();
+    void fetchStudioSettings();
+  }, [open, fetchGoogleStatus, fetchStudioSettings]);
 
   const handleConnectGoogle = async () => {
     setGoogleBusy(true);
+    setGoogleError(null);
     try {
       const { authUrl } = await backendApi.connectGoogle();
       window.location.href = authUrl;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Could not start Google connection.";
+      const msg = formatApiError(err, "Could not start Google connection.");
+      setGoogleError(msg);
       onNotify("err", "Google Connect Failed", msg);
       setGoogleBusy(false);
     }
@@ -175,7 +182,7 @@ export default function SettingsModal({
       onGoogleStatusChange(updated);
       onNotify("ok", "Drive folder updated", `Archiving invoices to ${updated.gdriveFolderId}.`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Could not update Drive folder.";
+      const msg = formatApiError(err, "Could not update Drive folder.");
       onNotify("err", "Folder update failed", msg);
     } finally {
       setSavingFolder(false);
@@ -184,6 +191,7 @@ export default function SettingsModal({
 
   const handleDisconnectGoogle = async () => {
     setGoogleBusy(true);
+    setGoogleError(null);
     try {
       await backendApi.disconnectGoogle();
       const empty: GoogleConnectionStatus = {
@@ -198,7 +206,8 @@ export default function SettingsModal({
       onGoogleStatusChange(empty);
       onNotify("ok", "Google disconnected", "Reconnect anytime to send invoices and archive PDFs.");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Could not disconnect Google account.";
+      const msg = formatApiError(err, "Could not disconnect Google account.");
+      setGoogleError(msg);
       onNotify("err", "Disconnect failed", msg);
     } finally {
       setGoogleBusy(false);
@@ -238,7 +247,7 @@ export default function SettingsModal({
       onNotify("ok", "Settings saved", "Synced across your studio workspace.");
       onClose();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Could not save settings.";
+      const msg = formatApiError(err, "Could not save settings.");
       onNotify("err", "Save failed", msg);
     } finally {
       setSaving(false);
@@ -254,30 +263,27 @@ export default function SettingsModal({
       width="max-w-2xl"
     >
       <div className="space-y-5">
-        {loading && (
-          <div className="flex items-center gap-2 rounded-lg border border-hair bg-paper px-4 py-3 text-[12.5px] text-mute">
-            <Loader2 size={15} className="animate-spin" />
-            Loading workspace settings…
-          </div>
-        )}
-
-        {loadError && (
-          <div className="rounded-lg border border-overdue/30 bg-overduesoft px-4 py-3 text-[12.5px] text-overdue">
-            <p className="font-bold">Could not load settings</p>
-            <p className="mt-0.5 text-[12px]">{loadError}</p>
-          </div>
-        )}
-
-        {/* -------------------------------------------- Google Gmail & Drive */}
-        <section className="rounded-xl border border-hair bg-paper/70 p-4">
+        {/* -------------------------------------------- Google Gmail & Drive (ALWAYS VISIBLE AT TOP) */}
+        <section
+          aria-label="Google Gmail and Drive integration"
+          className="rounded-xl border border-ink/15 bg-paper/80 p-4 shadow-sheet"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <Micro>Google Gmail &amp; Drive</Micro>
+              <Micro className="text-ink">Google Gmail &amp; Drive</Micro>
               <p className="mt-1 text-[12.5px] text-mute">
-                Required to email PDF invoices from your Gmail and archive copies to Google Drive.
+                Connect your Google account to email PDF invoices from Gmail and archive copies to Google Drive.
               </p>
             </div>
-            {googleStatus.connected ? (
+            {googleLoading ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1 text-[11.5px] font-bold text-mute border border-hair">
+                <Loader2 size={12} className="animate-spin" /> Checking…
+              </span>
+            ) : googleError ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-overduesoft px-3 py-1 text-[11.5px] font-bold text-overdue">
+                <AlertCircle size={13} /> Status Error
+              </span>
+            ) : googleStatus?.connected ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-paidsoft px-3 py-1 text-[11.5px] font-bold text-paid">
                 <CheckCircle2 size={13} /> Connected
               </span>
@@ -288,7 +294,37 @@ export default function SettingsModal({
             )}
           </div>
 
-          {googleStatus.connected ? (
+          {googleLoading ? (
+            <div className="mt-3.5 flex items-center gap-2 border-t border-hair pt-3.5 text-[12.5px] text-mute">
+              <Loader2 size={14} className="animate-spin" />
+              Checking Gmail &amp; Drive connection status…
+            </div>
+          ) : googleError ? (
+            <div className="mt-3.5 space-y-2.5 border-t border-hair pt-3.5">
+              <div className="rounded-lg border border-overdue/30 bg-overduesoft px-3.5 py-2.5 text-[12px] text-overdue">
+                <p className="font-bold">Could not load Google connection status</p>
+                <p className="mt-0.5 break-words font-mono text-[11px]">{googleError}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void fetchGoogleStatus()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-ink bg-white px-3.5 py-2 text-[12.5px] font-bold text-ink transition hover:bg-ink hover:text-white"
+                >
+                  <RefreshCw size={13} /> Retry
+                </button>
+                <button
+                  type="button"
+                  disabled={googleBusy}
+                  onClick={() => void handleConnectGoogle()}
+                  className="inline-flex items-center gap-2 rounded-md bg-ink px-4 py-2 text-[12.5px] font-bold text-white transition hover:bg-black disabled:opacity-50"
+                >
+                  {googleBusy ? <Loader2 size={13} className="animate-spin" /> : <Link2 size={13} />}
+                  Connect Gmail &amp; Drive
+                </button>
+              </div>
+            </div>
+          ) : googleStatus?.connected ? (
             <div className="mt-3.5 space-y-3 border-t border-hair pt-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[12.5px]">
@@ -340,6 +376,29 @@ export default function SettingsModal({
             </div>
           )}
         </section>
+
+        {loading && (
+          <div className="flex items-center gap-2 rounded-lg border border-hair bg-paper px-4 py-3 text-[12.5px] text-mute">
+            <Loader2 size={15} className="animate-spin" />
+            Loading workspace settings…
+          </div>
+        )}
+
+        {loadError && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-overdue/30 bg-overduesoft px-4 py-3 text-[12.5px] text-overdue">
+            <div className="min-w-0 flex-1">
+              <p className="font-bold">Could not load settings</p>
+              <p className="mt-0.5 break-words font-mono text-[11px]">{loadError}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void fetchStudioSettings()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-overdue bg-white px-3 py-1.5 text-[12px] font-bold text-overdue transition hover:bg-overdue hover:text-white"
+            >
+              <RefreshCw size={12} /> Retry
+            </button>
+          </div>
+        )}
 
         {/* -------------------------------------------- Bank / Blank Selector */}
         <section className="space-y-3 rounded-xl border border-hair bg-white p-4">

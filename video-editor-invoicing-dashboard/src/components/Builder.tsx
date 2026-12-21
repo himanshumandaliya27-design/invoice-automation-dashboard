@@ -6,6 +6,7 @@ import {
   FileDown,
   FilePenLine,
   Landmark,
+  Link2,
   Palette,
   Plus,
   Save,
@@ -81,6 +82,7 @@ interface Props {
   onDownloadDraftPdf: (inv: Invoice) => void;
   onOpenSettings: () => void;
   onCancel: () => void;
+  googleConnected?: boolean | null;
 }
 
 const CURRENCIES: Currency[] = ["INR", "USD", "EUR", "GBP"];
@@ -104,6 +106,7 @@ export default function Builder({
   onDownloadDraftPdf,
   onOpenSettings,
   onCancel,
+  googleConnected,
 }: Props) {
   const savedDrafts = useMemo(() => invoices.filter((i) => i.status === "draft"), [invoices]);
 
@@ -1098,8 +1101,26 @@ export default function Builder({
           </AnimatePresence>
         </section>
 
-        {/* actions: generate/convert + save draft + webhook */}
+        {/* actions: generate/convert + save draft + settings */}
         <section className="rounded-xl border border-hair bg-white p-4 sm:p-5 shadow-sheet">
+          {googleConnected === false && (
+            <div
+              role="status"
+              className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-pending/30 bg-pendingsoft px-3.5 py-2.5"
+            >
+              <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-semibold text-pending">
+                <Link2 size={14} className="shrink-0" />
+                <span>Gmail &amp; Drive not connected — connect Google before emailing invoices.</span>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-ink px-3 py-1.5 text-[11.5px] font-bold text-white transition hover:bg-black"
+              >
+                Connect Gmail &amp; Drive
+              </button>
+            </div>
+          )}
           <div className="flex flex-col gap-2.5">
             <div className="relative w-full">
               <button
