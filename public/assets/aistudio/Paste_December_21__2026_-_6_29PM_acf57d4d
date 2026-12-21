@@ -1,0 +1,315 @@
+# Master Build Prompt: CUT/ROOM Multi-Client Outbound Invoice Backend (Railway) + React Dashboard Integration
+
+Build a production-ready **Node.js 22+ (TypeScript, ESM, Express)** backend designed to deploy on **Railway** alongside a private **`gotenberg/gotenberg:9-chromium`** service, replacing an n8n workflow (`CUT/ROOM — Outbound Invoice Automation & Overdue Dunning Engine`) and connecting directly to the existing **Supabase** project and **React + TypeScript + Tailwind (Vite, Netlify)** dashboard.
+
+---
+
+## 1. Architecture & Multi-Client Deployment Topology
+
+1. **Frontend (unchanged host):** React + Vite + TypeScript + Tailwind CSS hosted on **Netlify**. Never stores `x-api-key`, Google secrets, Gemini keys, or `service_role` keys in browser code or `localStorage`.
+2. **Backend API (`invoice-api` on Railway):** Express + TypeScript server handling:
+   - Supabase JWT-authenticated API endpoints for 5+ isolated studio owners (`owner_id = auth.uid()`).
+   - Loop 1: Deterministic invoice creation, idempotency, Indian FY numbering, Gemini anomaly audit, human-in-the-loop (HITL) approval flow, parallel HTML→PDF + Gemini email drafting, parallel Gmail send + Drive archiving, and Supabase logging.
+   - Loop 2: Daily automated overdue dunning cron (`09:00 Asia/Kolkata`) scoped and isolated per `owner_id`.
+   - Multi-tenant Google OAuth2 connect/disconnect routes (`/api/v1/auth/google/*`) storing encrypted refresh tokens per owner.
+3. **PDF Engine (`gotenberg` on Railway private network):**
+   - Docker image: `gotenberg/gotenberg:9-chromium` (internal URL: `http://gotenberg.railway.internal:3000`).
+   - Keep Gotenberg off the public internet (private Railway networking only); optionally support `GOTENBERG_BASIC_AUTH_USER` / `GOTENBERG_BASIC_AUTH_PASS` headers if configured.
+   - Use endpoint `POST /forms/chromium/convert/html` with `multipart/form-data`: `files` (`index.html`), `preferCssPageSize=true`, `printBackground=true`. Do NOT pass deprecated Gotenberg 8 fields.
+4. **Database & Auth:** Existing **Supabase** PostgreSQL + Supabase Auth.
+
+---
+
+## 2. Existing Supabase Schema Contract & Minimal Migration
+
+### Existing Live Tables (DO NOT DROP OR RENAME)
+Always supply every `NOT NULL` column on insert/update:
+
+- **`public.clients`**: `id` (text, PK), `owner_id` (uuid, NN), `name` (text, NN), `email` (text, NN), `phone` (text, NN), `address` (text, NN), `company` (text, NN), `currency` (text, NN), `tax_rate` (numeric, NN), `created_at`, `updated_at`.
+- **`public.presets`**: `id` (text, PK), `owner_id` (uuid, NN), `name` (text, NN), `unit_price` (numeric, NN), `created_at`, `updated_at`.
+- **`public.studio_settings`**: `owner_id` (uuid, PK/NN), `display_name` (text, NN), `email` (text, NN), `note` (text, NN), `invoice_style` (jsonb, NN), `created_at`, `updated_at`, plus nullable columns: `address`, `bank_account_holder`, `bank_account_number`, `bank_ifsc_code`, `bank_name`, `bank_branch`.
+- **`public.invoices`**: `invoice_id` (uuid, PK, NN), `invoice_number` (text, NN), `idempotency_key` (text, NN), `dedupe_hash` (text, NN), `client_id` (text, NN), `client_name` (text, NN), `client_email` (text, NN), `client_company` (text, null), `project_context` (text, null), `line_items` (jsonb, NN), `currency` (text, NN), `subtotal` (numeric, NN), `discount` (numeric, NN), `tax_rate` (numeric, NN), `tax_amount` (numeric, NN), `grand_total` (numeric, NN), `issue_date` (date, NN), `due_date` (date, NN), `status` (text, NN), `pdf_drive_url` (text, null), `reminder_stage` (int, NN), `audit_log` (jsonb, NN), `created_at`, `updated_at`, `owner_id` (uuid, null — backend MUST always populate from verified JWT), `client_phone` (text, NN — default `''`), `client_address` (text, NN — default `''`), `due_days` (int, NN), `paid_at` (timestamptz, null), `turnaround_days` (int, NN — default `0`), `style` (jsonb, null), plus nullable columns: `document_type`, `financial_year`, `sequence_number`, `payment_communication`, `amount_in_words`.
+- Existing unique constraint: `UNIQUE (owner_id, invoice_number)` (`invoices_owner_invoice_number_key`).
+
+### Generate `sql/001_multi_client_backend.sql` (Run Once in Supabase SQL Editor)
+Create an idempotent SQL migration that adds ONLY what the multi-client backend needs without touching existing data:
+1. Create **`public.google_integrations`**:
+   - `owner_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE`
+   - `google_email TEXT NOT NULL`
+   - `encrypted_refresh_token TEXT NOT NULL` (AES-256-GCM ciphertext JSON/base64 stored strictly server-side)
+   - `gdrive_folder_id TEXT` (auto-created `"Client Invoices"` folder ID, editable per owner)
+   - `gdrive_folder_name TEXT DEFAULT 'Client Invoices'`
+   - `scopes TEXT[] NOT NULL DEFAULT '{}'`
+   - `connected_at TIMESTAMPTZ NOT NULL DEFAULT now()`
+   - `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()`
+   - `is_active BOOLEAN NOT NULL DEFAULT true`
+   - **Security:** Enable RLS, **revoke `SELECT` on `encrypted_refresh_token` from `anon` and `authenticated`** (only `service_role` backend reads tokens). Expose non-secret connection status via backend API `GET /api/v1/auth/google/status` or a safe view `public.google_integration_status` (`owner_id`, `google_email`, `gdrive_folder_id`, `gdrive_folder_name`, `connected_at`, `is_active`).
+2. Add optional **per-owner config columns** to `public.studio_settings` (`ADD COLUMN IF NOT EXISTS`):
+   - `invoice_prefix TEXT DEFAULT 'INV'`
+   - `numbering_mode TEXT DEFAULT 'indian_fy'` (`'indian_fy'` -> `INV/26-27/0021`, `'calendar_year'` -> `INV-2026-0001`)
+   - `starting_sequence INTEGER DEFAULT 0`
+   - `default_currency TEXT DEFAULT 'INR'`
+   - `default_document_type TEXT DEFAULT 'Proforma Invoice'`
+   - `approval_threshold NUMERIC(12,2)` (nullable; when null, backend picks currency-aware default: `1000` for USD/EUR/GBP, `50000` for INR)
+   - `dunning_enabled BOOLEAN DEFAULT true`
+   - `tagline TEXT DEFAULT 'Editorial · Color Grade · Sound Design'`
+   - `payment_instructions TEXT`
+3. Add unique per-owner index for idempotency:
+   - `CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_owner_idempotency ON public.invoices (owner_id, idempotency_key);`
+   - `CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_owner_fy_seq ON public.invoices (owner_id, financial_year, sequence_number) WHERE sequence_number IS NOT NULL;`
+4. Enforce strict multi-tenant RLS on `clients`, `presets`, `studio_settings`, and `invoices`:
+   - Replace any `USING (true)` policies for `authenticated` with `USING (owner_id = auth.uid()) WITH CHECK (owner_id = auth.uid())`.
+   - Ensure `service_role` retains full access on `public` tables.
+
+---
+
+## 3. Environment Variables (`.env.example`)
+
+```env
+PORT=3000
+NODE_ENV=production
+TZ=Asia/Kolkata
+
+FRONTEND_URL=[https://invoice-automation-dashboard.netlify.app](https://invoice-automation-dashboard.netlify.app)
+BACKEND_URL=[https://your-invoice-api.up.railway.app](https://your-invoice-api.up.railway.app)
+CORS_ALLOWED_ORIGINS=[https://invoice-automation-dashboard.netlify.app](https://invoice-automation-dashboard.netlify.app),http://localhost:5173
+
+# Supabase (server-side only; never expose service_role in React)
+SUPABASE_URL=[https://your-project.supabase.co](https://your-project.supabase.co)
+SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+
+# Google Gemini API (@google/genai)
+GEMINI_API_KEY=your-gemini-api-key
+GEMINI_MODEL=gemini-4-hydrogen
+
+# Gotenberg 9 Chromium private Railway service
+GOTENBERG_URL=[http://gotenberg.railway.internal:3000](http://gotenberg.railway.internal:3000)
+GOTENBERG_BASIC_AUTH_USER=
+GOTENBERG_BASIC_AUTH_PASS=
+
+# Google OAuth2 (single Google Cloud Web App set to "In production")
+GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-client-secret
+GOOGLE_REDIRECT_URI=[https://your-invoice-api.up.railway.app/api/v1/auth/google/callback](https://your-invoice-api.up.railway.app/api/v1/auth/google/callback)
+
+# Security secrets (generate via: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
+TOKEN_ENCRYPTION_KEY=64-char-hex-string-for-aes-256-gcm
+APPROVAL_HMAC_SECRET=64-char-hex-string-for-hitl-and-oauth-state
+CRON_SECRET=64-char-hex-string-for-railway-cron
+
+# Scheduling
+ENABLE_IN_PROCESS_CRON=true
+DUNNING_CRON_SCHEDULE=0 9 * * *
+DUNNING_TIMEZONE=Asia/Kolkata
+```
+
+---
+
+## 4. Exact Project Folder Structure (`backend/`)
+
+```text
+backend/
+├── package.json              # "type": "module", Node >= 22, tsx/tsc build
+├── tsconfig.json
+├── Dockerfile                # Multi-stage lean Node 22 Alpine build for Railway
+├── .env.example
+├── sql/
+│   └── 001_multi_client_backend.sql
+└── src/
+    ├── server.ts             # Express bootstrap, helmet, CORS, routes, graceful shutdown, optional cron
+    ├── config/
+    │   └── env.ts            # Zod-validated environment config (fail fast on missing required vars)
+    ├── middleware/
+    │   ├── verifySupabaseJwt.ts  # Parses Authorization: Bearer <token>, calls supabase.auth.getUser(), attaches req.user.id as ownerId
+    │   ├── verifyCronSecret.ts   # Timing-safe check for x-cron-secret on /internal/cron/dunning
+    │   └── errorHandler.ts       # Structured JSON error responses (no stack leaks in prod)
+    ├── lib/
+    │   ├── crypto.ts         # AES-256-GCM encrypt/decrypt for refresh tokens + HMAC-SHA256 sign/verify with timingSafeEqual
+    │   ├── supabase.ts       # Admin Supabase client (service_role, persistSession: false)
+    │   └── logger.ts         # Structured JSON logging (pino or console wrapper) masking secrets/tokens
+    ├── routes/
+    │   ├── health.ts         # GET /health (checks server + optional Gotenberg /health)
+    │   ├── googleAuth.ts     # /api/v1/auth/google/{connect,callback,status,folder,disconnect}
+    │   ├── settings.ts       # GET/PUT /api/v1/settings (auto-upserts default studio_settings row for new ownerId)
+    │   ├── invoices.ts       # POST /api/v1/invoices/create, GET /api/v1/invoices/:id/approval, POST approval/approve/reject, preview-html, test-pdf
+    │   └── cron.ts           # POST /internal/cron/dunning
+    ├── services/
+    │   ├── googleClient.ts   # Loads & decrypts ownerId refresh_token, returns authenticated Gmail & Drive clients, auto-creates "Client Invoices" folder
+    │   ├── gmailService.ts   # Sends raw RFC 2822 MIME HTML emails with optional PDF Buffer attachments via Gmail API
+    │   ├── driveService.ts   # Uploads PDF Buffer to owner's folder, extracts fileId from webViewLink, downloads PDF Buffer
+    │   ├── invoiceSequence.ts # Per-owner idempotency check + Indian FY (Apr-Mar) or Calendar Year sequence computation
+    │   ├── invoiceMath.ts    # Zero-LLM deterministic math, clamping, en-IN/en-US formatting, Indian amount-in-words, SHA-256 dedupe_hash
+    │   ├── invoiceHtml.ts    # Escaped HTML/CSS renderer supporting 'minimalist', 'bank_proforma', and 'blank' modes driven by studio_settings
+    │   ├── gotenberg.ts      # Multipart POST to Gotenberg 9 /forms/chromium/convert/html returning PDF Buffer
+    │   ├── geminiAgent.ts    # @google/genai client: anomaly audit, client email draft, Stage 1 friendly reminder, Stage 7 firm follow-up + strict JSON parsing + fallbacks
+    │   └── invoicePipeline.ts # Orchestrates Loop 1 end-to-end (shared by /create and /approve)
+    └── jobs/
+        └── dunningJob.ts     # Orchestrates Loop 2 across all owners with isolation & retry safety
+```
+
+---
+
+## 5. Exact Backend Implementation Specs
+
+### A. Multi-Client Auth & Google OAuth Flow (`googleAuth.ts` + `googleClient.ts`)
+- **JWT Auth:** Every `/api/v1/*` route (except OAuth callback and HMAC-signed email approval routes) requires `verifySupabaseJwt`. Extract `ownerId = req.user.id` **exclusively from the verified JWT**—never trust `owner_id` from request body or query params.
+- **Scopes:** `https://www.googleapis.com/auth/gmail.send`, `https://www.googleapis.com/auth/drive.file`, `https://www.googleapis.com/auth/userinfo.email` (least privilege: `drive.file` accesses folders/PDFs created by the app).
+- **`GET /api/v1/auth/google/connect` (authenticated OR `POST` returning `{ authUrl }` so React can attach the `Authorization` header cleanly):**
+  - Prefer **`POST /api/v1/auth/google/connect`** (JWT-protected) returning `{ authUrl }` so React never puts the Supabase JWT in a URL query string.
+  - Sign `state` payload `{ ownerId, nonce, exp: now + 10m }` with `APPROVAL_HMAC_SECRET`.
+  - Generate OAuth URL with `access_type: 'offline'`, `prompt: 'consent'`, `include_granted_scopes: true`.
+- **`GET /api/v1/auth/google/callback`:**
+  - Verify HMAC signature & expiry of `state` (`timingSafeEqual`), exchange `code` for tokens.
+  - Require `tokens.refresh_token` (if missing, return clean redirect with `?google=missing_refresh_token`).
+  - Fetch Google account email via `oauth2.userinfo.get()`.
+  - If the owner has no `gdrive_folder_id` yet, create a `"Client Invoices"` folder in their Google Drive and store its ID.
+  - Encrypt `refresh_token` using AES-256-GCM (`iv:authTag:ciphertext` base64), upsert into `public.google_integrations`.
+  - Redirect browser to `${FRONTEND_URL}/settings?google=connected`.
+- **`GET /api/v1/auth/google/status`:** Returns `{ connected, googleEmail, gdriveFolderId, gdriveFolderName, connectedAt }` (never returns tokens).
+- **`PATCH /api/v1/auth/google/folder`:** Updates `gdrive_folder_id` for `ownerId`.
+- **`POST /api/v1/auth/google/disconnect`:** Best-effort token revoke via Google revoke endpoint, marks `is_active = false` / deletes row in `public.google_integrations`.
+- **`getGoogleClientsForOwner(ownerId)`:** Queries `google_integrations` where `owner_id = $1 AND is_active = true`; throws typed `GoogleNotConnectedError` (`409`) if missing. Decrypts `refresh_token`, instantiates `google.auth.OAuth2`, returns `{ gmail, drive, googleEmail, gdriveFolderId }`. Wrap token refresh errors (`invalid_grant`) to flip `is_active = false` and surface a clear `"Reconnect Google in Settings"` error to the owner.
+
+### B. Loop 1 — Outbound Invoice Engine (`POST /api/v1/invoices/create`)
+Request body validated with **Zod**:
+- `invoice_id?: string` (optional UUID when sending/promoting an existing `Draft` row so it updates in place instead of causing `23505`!)
+- `idempotency_key: string` (required, trimmed)
+- `client`: `{ client_id: string, name?: string, email: string, company?: string, phone?: string, address?: string }`
+- `invoice_meta`: `{ currency?: string, tax_rate?: number, discount?: number, due_days?: number, turnaround_days?: number, project_context?: string, document_type?: string, issue_date?: string, style?: Record<string, unknown> }`
+- `line_items`: non-empty array of `{ description: string, quantity: number (> 0), unit_price: number (>= 0) }`
+
+Execute in exact order:
+1. **Load owner settings & check Google connection:** Fetch `public.studio_settings` for `ownerId` (auto-upsert safe defaults if missing). Verify `google_integrations` is active for `ownerId` *before* burning a sequence number or creating a stuck record.
+2. **Per-owner Idempotency & Sequence (`invoiceSequence.ts`):**
+   - Check if `(owner_id = ownerId AND idempotency_key = key)` already exists (excluding the passed draft `invoice_id` if status is `'Draft'`). If already processed (`status !== 'Draft'`), return HTTP `200` `{ status: 'duplicate', invoice_id, invoice_number, pdf_drive_url }` cleanly.
+   - Compute Indian Financial Year (`Apr–Mar`) using `Asia/Kolkata` date: month >= 4 -> `YY-(YY+1)` (e.g., `26-27`), else `(YY-1)-YY`.
+   - Fetch max `sequence_number` (and fallback regex parse on `invoice_number` supporting both `INV/26-27/0021` and `INV-2026-0001`) scoped strictly to `owner_id = ownerId` and current period.
+   - `nextSeq = Math.max(maxExistingSeq, studioSettings.starting_sequence || 0) + 1`.
+   - Format `invoice_number`:
+     - If `numbering_mode === 'indian_fy'` (default): `${prefix}/${fy}/${String(nextSeq).padStart(4, '0')}` (e.g., `INV/26-27/0022`).
+     - If `numbering_mode === 'calendar_year'`: `${prefix}-${year}-${String(nextSeq).padStart(4, '0')}`.
+   - Set `payment_communication = invoice_number`.
+   - Handle PostgreSQL race condition `23505` on `(owner_id, invoice_number)` by retrying sequence allocation up to 3 times.
+3. **Deterministic Math & Normalization (`invoiceMath.ts` — ZERO LLM arithmetic):**
+   - `round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100`.
+   - Validate finite numbers, clamp `discount = round2(Math.min(Math.max(0, rawDiscount), subtotal))`.
+   - Compute `taxableAmount`, `taxAmount`, `grandTotal`, `discountPct`.
+   - Format currencies using `Intl.NumberFormat(currency === 'INR' ? 'en-IN' : 'en-US', { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 })`.
+   - Compute `amount_in_words`:
+     - For `INR`: Indian numbering system (Crore / Lakh / Thousand / Hundred, e.g., `36050` -> `"Thirty-Six Thousand And Fifty Rupees"`, handle paise if fractional).
+     - For other currencies: standard international words + currency name.
+   - Compute `issue_date` (default today in `Asia/Kolkata`, `YYYY-MM-DD`) and `due_date = issue_date + due_days`.
+   - Compute `dedupe_hash = crypto.createHash('sha256').update(`${ownerId}|${clientEmail}|${grandTotal.toFixed(2)}|${issueDate}`).digest('hex')`.
+   - Compute `client_slug` safely (lowercase alphanumeric hyphenated) and PDF filename replacing `/` with `_` (e.g., `INV_26-27_0022_hardik-nahar.pdf`).
+4. **Gemini Anomaly & Validation Agent (`geminiAgent.ts`):**
+   - Use `@google/genai` (`new GoogleGenAI({ apiKey: env.GEMINI_API_KEY })`) with `model: env.GEMINI_MODEL` (default `'gemini-4-hydrogen'`).
+   - Pass pre-calculated JSON + `currency` + currency-aware price sanity range (e.g., for `INR`: flag `₹0`, `< ₹200`, or `> ₹2,50,000` single edit without context; for `USD`: flag `$0`, `< $10`, or `> $5,000` without context). Keep rules: missing company or vague `project_context`, `discount_pct > 30%`, outlier unit prices, duplicate line item descriptions.
+   - Strict JSON output `{ anomaly_detected: boolean, risk_level: 'low' | 'medium' | 'high', reason: string }`. Strip markdown code fences safely; on Gemini error/timeout, return safe fallback `{ anomaly_detected: false, risk_level: 'low', reason: 'Automated anomaly check unavailable; proceeded under threshold.' }` or configurable fail-safe `'high'` so the invoice never hangs.
+5. **Approval Gate (NO in-memory pauses!):**
+   - Compute effective `approvalThreshold = studioSettings.approval_threshold ?? (currency === 'INR' ? 50000 : 1000)`.
+   - If `grand_total > approvalThreshold || audit.anomaly_detected === true`:
+     - Upsert/insert row into `public.invoices` with `status = 'Pending Approval'`, all required `NOT NULL` columns, `owner_id`, FY columns, and `audit_log` entry `{ event: 'pending_owner_approval', timestamp, risk_level, reason }`.
+     - Send approval email to **`studioSettings.email`** via **that owner's Gmail** (`getGoogleClientsForOwner(ownerId)`), listing invoice number, client, project, grand total formatted, due date, Gemini risk/reason, and line items.
+     - Include **two HMAC-SHA256 signed links** (`exp = +72h`) pointing to `GET /api/v1/invoices/:invoiceId/approval?action=approve&exp=...&sig=...` and `action=reject`.
+     - **Important email-scanner protection:** `GET /approval` must render a lightweight HTML confirmation page with a `<form method="POST">` button (`Confirm Approve & Send` / `Confirm Reject`) so automated Gmail/Outlook link scanners cannot accidentally approve or reject an invoice on prefetch.
+     - Return HTTP `202` `{ status: 'Pending Approval', invoice_id, invoice_number, risk_level, reason }`.
+6. **Delivery & Archiving Pipeline (`deliverInvoice(invoiceRow, studioSettings)`):**
+   - Triggered directly when below threshold & clean, OR when owner clicks Approve (email `POST /approval` or dashboard `POST /api/v1/invoices/:id/approve`).
+   - Guard against double-execution with an atomic conditional update or lock (`status` must be `'Pending Approval'` / `'Draft'` / `'Sending'`).
+   - Run in **parallel (`Promise.all`)**:
+     1. `renderInvoiceHtml(invoice, studioSettings)` -> `convertHtmlToPdf(html)` via Gotenberg 9 -> returns `pdfBuffer`.
+     2. `draftClientEmail(invoice, studioSettings)` via Gemini (`gemini-4-hydrogen`) returning `{ email_subject, email_html_body }` (warm, concise, no stiff cliches like `"Please find attached"` / `"I hope this email finds you well"`, zero altered numbers, deterministic fallback template on parse/API failure).
+   - **HTML Template (`invoiceHtml.ts`):** Escape every interpolated value (`escapeHtml`). Read branding and layout dynamically from `studioSettings` + per-invoice `style` override (`invoice.style ?? studioSettings.invoice_style`):
+     - Support `template_mode`:
+       - **`'bank_proforma'`**: Matches the uploaded Proforma Invoice layout — Studio name, address, email, and Bank details (`bank_account_holder`, `bank_account_number`, `bank_ifsc_code`, `bank_name`, `bank_branch`) in header; `Proforma Invoice INV/26-27/XXXX`; `DD/MM/YYYY` dates when `currency === 'INR'`; Client name + full `client_address`; clean line-items table; `Payment Communication: INV/26-27/XXXX`; `Total amount in words`.
+       - **`'minimalist'`**: Clean editorial CUT/ROOM layout (4px top bar, JetBrains Mono figures, issue/due/terms/currency grid, project context box, items table, totals block, footer payment instructions).
+       - **`'blank'`**: Clean minimal invoice without pre-filled bank details block (for clients who prefer custom notes or no bank details shown).
+     - Only render the bank details block if `show_bank_details !== false` AND at least one bank field is non-empty (or in `'bank_proforma'` mode).
+   - Run in **parallel (`Promise.all`)**:
+     1. Send email with `pdfBuffer` attached via owner's Gmail API (`gmailService.sendEmail`).
+     2. Upload `pdfBuffer` to owner's `gdrive_folder_id` via owner's Drive API (`driveService.uploadPdf`).
+     *(If Gmail succeeds and Drive fails, record `gmail_message_id` and retry/log the Drive error cleanly instead of resending a duplicate email!)*
+   - Update (if existing `Draft` / `Pending Approval` row) or insert row in `public.invoices` with `status = 'Sent'`, `pdf_drive_url`, `reminder_stage = 0`, and append `{ event: 'invoice_sent', timestamp, gmail_message_id, pdf_drive_url }` to `audit_log`.
+   - Return HTTP `200` `{ status: 'Sent', invoice_id, invoice_number, pdf_drive_url, grand_total, grand_total_formatted }`.
+7. **Reject Path (`POST /api/v1/invoices/:id/reject` or email confirm POST):**
+   - Verify owner JWT (or valid HMAC signature). Update `status = 'Rejected'` and append `{ event: 'rejected_by_owner', timestamp }` to `audit_log`.
+
+### C. Loop 2 — Daily Automated Overdue Dunning Bot (`dunningJob.ts`)
+- Triggered by `node-cron` (`DUNNING_CRON_SCHEDULE`, default `'0 9 * * *'`, timezone `'Asia/Kolkata'`) when `ENABLE_IN_PROCESS_CRON=true`, AND via `POST /internal/cron/dunning` (protected by `CRON_SECRET`) so Railway Cron can also invoke it cleanly if in-process cron is disabled.
+- Use an in-memory mutex flag (or Postgres advisory lock) to prevent overlapping cron executions.
+- Query `public.invoices`: `status IN ('Sent', 'Overdue') AND due_date < todayIST AND reminder_stage < 14 ORDER BY due_date ASC`.
+- Group rows by `owner_id`. For each `owner_id`:
+  - Fetch `studio_settings` (skip if `dunning_enabled === false` or missing).
+  - Load `getGoogleClientsForOwner(ownerId)` (if not connected / revoked, log warning and skip **only that owner** so all other clients still process cleanly).
+  - For each invoice in `try/catch` (one bad invoice never crashes the batch):
+    - Calculate `daysOverdue` in `Asia/Kolkata` date math.
+    - Exact tiering:
+      - `daysOverdue >= 14 && reminder_stage < 14` -> `'escalate_14'`
+      - `daysOverdue >= 7 && reminder_stage < 7` -> `'firm_7'`
+      - `daysOverdue >= 1 && reminder_stage < 1` -> `'polite_1'`
+      - Else skip.
+    - Format `grand_total_formatted` with `en-IN` for `INR` / `en-US` otherwise.
+    - **`polite_1`**: Gemini drafts brief warm Stage 1 reminder (no altered numbers) -> owner's Gmail sends -> update `invoices` where `invoice_id = id AND reminder_stage < 1` setting `status = 'Overdue'`, `reminder_stage = 1`, appending `dunning_stage_1_sent`.
+    - **`firm_7`**: In parallel: Gemini drafts firm Stage 7 follow-up AND download archived PDF from owner's Drive using extracted `fileId` (`/\/d\/([a-zA-Z0-9_-]+)/` or `[?&]id=([a-zA-Z0-9_-]+)`). **Fallback:** if Drive file ID is missing or download returns 404, re-render the PDF via Gotenberg from stored invoice data before sending. Send via owner's Gmail with PDF attached -> update `invoices` where `invoice_id = id AND reminder_stage < 7` setting `status = 'Overdue'`, `reminder_stage = 7`, appending `dunning_stage_7_sent`.
+    - **`escalate_14`**: Send HTML escalation alert to **`studioSettings.email`** (that specific owner, NOT a global env email!) with client name, company, email, phone, project context, formatted amount, due date, days overdue, and archived Drive URL -> update `invoices` where `invoice_id = id AND reminder_stage < 14` setting `status = 'Overdue'`, `reminder_stage = 14`, appending `dunning_stage_14_escalated`.
+- Return summary JSON `{ processedOwners, stage1Sent, stage7Sent, stage14Escalated, skipped, errors }`.
+
+### D. Additional Dashboard Endpoints
+- `GET /health`: returns `{ status: 'ok', uptime, gotenberg: 'ok' | 'unreachable' }`.
+- `GET /api/v1/settings`: returns the authenticated owner's `studio_settings` (auto-inserts a clean default row if missing so a brand-new client never sees missing options!) + safe `googleConnection` status.
+- `PUT /api/v1/settings`: validates and updates `display_name`, `email`, `address`, `note`, `tagline`, `payment_instructions`, `bank_account_holder`, `bank_account_number`, `bank_ifsc_code`, `bank_name`, `bank_branch`, `invoice_prefix`, `numbering_mode`, `starting_sequence`, `default_currency`, `default_document_type`, `approval_threshold`, `dunning_enabled`, and `invoice_style` (including `template_mode: 'minimalist' | 'bank_proforma' | 'blank'`, `show_bank_details: boolean`).
+- `POST /api/v1/invoices/preview-html`: renders HTML preview directly from `invoiceHtml.ts` for live preview in React without saving or sending.
+- `POST /api/v1/invoices/:id/approve` & `POST /api/v1/invoices/:id/reject`: JWT-authenticated in-dashboard HITL actions checking `row.owner_id === ownerId`.
+
+---
+
+## 6. React Dashboard Connection Spec (Changes to Existing Vite + Netlify App)
+
+Provide a clean patch/integration guide (and helper file `src/lib/backendApi.ts`) for the existing React dashboard:
+
+1. **Environment variable (Netlify + local `.env`):**
+   - Add `VITE_BACKEND_URL=https://your-invoice-api.up.railway.app`.
+   - Remove all references to `x-api-key`, `N8N_API_KEY`, and n8n webhook URLs from frontend code and Settings UI.
+2. **Typed API Helper (`src/lib/backendApi.ts`):**
+   - Automatically fetches `const { data: { session } } = await supabase.auth.getSession()`.
+   - Throws a clear auth error if no session exists.
+   - Sends `Authorization: Bearer ${session.access_token}` and `Content-Type: application/json` to `${import.meta.env.VITE_BACKEND_URL}${path}`.
+   - Handles `401` (prompt re-login), `409` with `code: 'GOOGLE_NOT_CONNECTED'` (show CTA button to connect Gmail & Drive in Settings), and structured validation errors.
+3. **Fix Cross-Account "Bank / Blank" Option Sync Bug:**
+   - Remove any `localStorage`-only storage for bank details, invoice template mode (`Bank` vs `Blank` vs `Minimalist`), or feature visibility flags, and remove any hardcoded email checks (`user.email === ...`) or admin-only conditionals hiding the option from clients.
+   - Load and save `bank_*` fields + `invoice_style.template_mode` (`'blank' | 'bank_proforma' | 'minimalist'`) + `invoice_style.show_bank_details` exclusively via **`GET / PUT /api/v1/settings`** (backed by `public.studio_settings` keyed by `owner_id`).
+   - Always render the **Bank / Blank** selector for every authenticated user even if bank fields are currently empty.
+4. **Settings Page — "Google Gmail & Drive" Card:**
+   - Calls `GET /api/v1/auth/google/status` on mount.
+   - Shows **"Connect Gmail & Drive"** button calling `POST /api/v1/auth/google/connect` and redirecting `window.location.href = authUrl`.
+   - Shows green Connected badge + connected Google email + editable Drive Folder ID + **"Disconnect"** button.
+   - Handles `?google=connected` query param toast on callback return.
+5. **Invoice Create / Save Draft Flow:**
+   - **Save Draft:** Insert new row with `owner_id: session.user.id` (never hardcode invoice numbers globally; rely on per-owner unique constraint). If editing an existing draft (`currentDraftId`), ALWAYS call `.update(...)` by `invoice_id` instead of `.insert(...)`.
+   - **Send Invoice:** Call `POST /api/v1/invoices/create`, passing `invoice_id` if promoting a draft, plus `client` (`phone`, `address`, `company`, `email`, `name`, `client_id`), `invoice_meta`, `line_items`, and a deterministic `idempotency_key` persisted on the draft.
+   - **Pending Approval UI:** On rows with `status === 'Pending Approval'`, show **Approve & Send** and **Decline** buttons wired to `POST /api/v1/invoices/:id/approve` and `/reject`.
+
+---
+
+## 7. Deliverables Required
+
+1. Complete compilable TypeScript backend code under `backend/` (zero TODO stubs or pseudo-code).
+2. `backend/sql/001_multi_client_backend.sql` ready to execute in Supabase SQL Editor.
+3. `backend/Dockerfile`, `backend/.env.example`, and `railway.json` (or exact Railway deployment steps for both `invoice-api` and private `gotenberg/gotenberg:9-chromium`).
+4. `frontend-patch/src/lib/backendApi.ts` plus concise integration instructions for wiring Settings (`Bank/Blank` + Google Connect), Create Invoice, and Pending Approval buttons in the existing React dashboard.
+5. Automated unit tests (Vitest) for `invoiceMath.ts` (INR `36050` -> `₹36,050.00` and `"Thirty-Six Thousand And Fifty Rupees"`, USD formatting, discount clamping, tax math, Indian FY Apr–Mar rollover boundaries) and `dunningJob.ts` tiering (`0, 1, 6, 7, 13, 14` days overdue).
+
+---
+
+## 8. Acceptance & Security Verification Checklist
+
+Confirm before finishing:
+- [ ] Zero references to `x-api-key`, `n8n`, `PDFShift`, or `localStorage` auth secrets.
+- [ ] Two separate Supabase test users cannot read each other's `invoices`, `clients`, `presets`, `studio_settings`, or `google_integrations`.
+- [ ] Both users see the **Bank / Blank** selector immediately after login on a fresh Incognito window.
+- [ ] User A's invoices generate `INV/26-27/0001` and User B's also start at `INV/26-27/0001` without hitting `23505`.
+- [ ] High-value INR invoice (`₹36,050.00`) does NOT falsely trigger the `$1,000` USD approval gate.
+- [ ] Duplicate `idempotency_key` returns `200 { status: 'duplicate' }` without sending duplicate emails or creating duplicate rows.
+- [ ] Email approval `GET` link renders a confirmation button instead of mutating state on prefetch.
+- [ ] Gotenberg converts HTML (including `₹` glyph via Noto Sans / fallback font or embedded font stack) to a valid A4 PDF cleanly—verify the `₹` symbol renders instead of a blank box (`□`) in the container!
+- [ ] Stage 14 escalation emails the invoice's own `studio_settings.email`, and a disconnected Google account for Client A never stops dunning for Client B.

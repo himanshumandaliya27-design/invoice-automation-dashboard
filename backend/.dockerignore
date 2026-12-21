@@ -1,0 +1,14 @@
+node_modules
+dist
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+*.log
+npm-debug.log*
+coverage
+src/**/*.test.ts
+vitest.config.ts
+RAILWAY_DEPLOY.md
+sql
