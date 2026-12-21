@@ -3,7 +3,11 @@ import supabaseConfig from "../../../supabase-config.json";
 import { normalizeSupabaseUrl } from "./supabaseMappers";
 
 const envUrl = ((import.meta.env?.VITE_SUPABASE_URL as string | undefined) ?? "").trim();
-const envKey = ((import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined) ?? "").trim();
+const envKey = (
+  (import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined) ??
+  (import.meta.env?.VITE_SUPABASE_ANON_KEY as string | undefined) ??
+  ""
+).trim();
 
 export const SUPABASE_PROJECT_URL = normalizeSupabaseUrl(envUrl || supabaseConfig.projectUrl || "");
 const SUPABASE_PUBLISHABLE_KEY = (envKey || supabaseConfig.publishableKey || "").trim();

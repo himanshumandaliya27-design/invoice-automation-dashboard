@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -13,6 +16,11 @@ import { healthRouter } from './routes/health.js';
 import { invoicesRouter } from './routes/invoices.js';
 import { settingsRouter } from './routes/settings.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const publicDir = path.resolve(__dirname, '../public');
+const indexHtmlPath = path.join(publicDir, 'index.html');
+
 const app = express();
 
 app.set('trust proxy', 1);
@@ -20,6 +28,9 @@ app.disable('x-powered-by');
 
 app.use(
   helmet({
+    // Disable default CSP so the served React SPA can connect to configured Supabase origins,
+    // Google Fonts, and jsPDF blob previews without breakage in single-service deployment.
+    contentSecurityPolicy: false,
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   })
 );
@@ -28,12 +39,12 @@ const allowedOrigins = new Set(env.CORS_ALLOWED_ORIGINS);
 app.use(
   cors({
     origin(origin, callback) {
-      // Allow non-browser requests (health checks, Railway cron, server-to-server)
+      // Allow same-origin / non-browser requests (health checks, Railway cron, server-to-server)
       if (!origin) {
         callback(null, true);
         return;
       }
-      if (allowedOrigins.has(origin)) {
+      if (allowedOrigins.has(origin) || origin === env.BACKEND_URL || origin === env.FRONTEND_URL) {
         callback(null, true);
         return;
       }
@@ -53,11 +64,28 @@ app.use((req, _res, next) => {
   next();
 });
 
+// 1. Register health, API, and internal routes FIRST
 app.use('/', healthRouter);
 app.use('/api/v1/auth/google', googleAuthRouter);
 app.use('/api/v1/settings', settingsRouter);
 app.use('/api/v1/invoices', invoicesRouter);
 app.use('/internal/cron', cronRouter);
+
+// 2. Serve compiled React (Vite) frontend static bundle & Express 5-safe SPA fallback
+if (fs.existsSync(indexHtmlPath)) {
+  app.use(express.static(publicDir));
+  app.use((req, res, next) => {
+    if (
+      req.method !== 'GET' ||
+      req.path.startsWith('/api/') ||
+      req.path.startsWith('/internal/') ||
+      req.path === '/health'
+    ) {
+      return next();
+    }
+    res.sendFile(indexHtmlPath);
+  });
+}
 
 app.use((_req, _res, next) => {
   next(new HttpError(404, 'ROUTE_NOT_FOUND', 'Endpoint not found.'));
@@ -65,10 +93,12 @@ app.use((_req, _res, next) => {
 
 app.use(errorHandler);
 
-const server = app.listen(env.PORT, '0.0.0.0', () => {
+const port = Number(process.env.PORT) || env.PORT || 3000;
+const server = app.listen(port, '0.0.0.0', () => {
   logger.info('CUT/ROOM Invoice API started', {
-    port: env.PORT,
+    port,
     nodeEnv: env.NODE_ENV,
+    servingFrontend: fs.existsSync(indexHtmlPath),
     cronEnabled: env.ENABLE_IN_PROCESS_CRON,
     cronSchedule: env.DUNNING_CRON_SCHEDULE,
     timezone: env.DUNNING_TIMEZONE,

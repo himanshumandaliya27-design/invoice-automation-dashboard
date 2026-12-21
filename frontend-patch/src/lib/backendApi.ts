@@ -99,10 +99,7 @@ export class BackendApiError extends Error {
 }
 
 function getBackendBaseUrl(): string {
-  const url = import.meta.env.VITE_BACKEND_URL as string | undefined;
-  if (!url || !url.trim()) {
-    throw new Error('VITE_BACKEND_URL is not configured in environment variables.');
-  }
+  const url = (import.meta.env.VITE_BACKEND_URL as string | undefined) ?? '';
   return url.trim().replace(/\/+$/, '');
 }
 
