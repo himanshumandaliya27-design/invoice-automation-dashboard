@@ -135,6 +135,7 @@ export default function App() {
 
   const pendingClientWrites = useRef<Map<string, Promise<void>>>(new Map());
   const lastAuthUidRef = useRef<string | null>(null);
+  const refreshSeqRef = useRef(0);
   const userRef = useRef<User | null>(null);
   userRef.current = user;
 
@@ -249,7 +250,9 @@ export default function App() {
   const refreshFromSupabase = useCallback(async () => {
     const activeUser = userRef.current;
     if (!activeUser) return;
+    const seq = ++refreshSeqRef.current;
     const data = await fetchAllStudioData(activeUser);
+    if (seq !== refreshSeqRef.current) return;
     setNote(data.note);
     setDefaultStyle(data.invoiceStyle);
     setDefaultSender(data.senderProfile);
@@ -470,22 +473,56 @@ export default function App() {
   };
 
   const markPaid = (id: string) => {
-    const target = invoices.find((i) => i.id === id);
+    const target = invoices.find((i) => i.invoice_id === id || i.id === id);
     if (!target || target.status === "paid") return;
+    if (!target.invoice_id) {
+      notify("err", `Could not update ${target.id}`, "Missing invoice_id UUID for this invoice.");
+      return;
+    }
+
+    const invoiceUuid = target.invoice_id;
+    const prevStatus = target.status;
+    const prevPaidAt = target.paid_at;
+    const prevTurnaroundDays = target.turnaround_days;
     const created = new Date(target.created_at).getTime();
     const paidAt = new Date().toISOString();
-    const turnaroundDays = Math.max(1, Math.round((Date.now() - created) / 86_400_000));
-    setInvoices((prev) =>
-      prev.map((i) => (i.id === id ? { ...i, status: "paid", paid_at: paidAt, turnaround_days: turnaroundDays } : i)),
+    const turnaroundDays = Math.max(
+      1,
+      Math.round((Date.now() - (Number.isFinite(created) ? created : Date.now())) / 86_400_000),
     );
-    void markInvoicePaidRow(id, paidAt, turnaroundDays)
-      .then(() => {
-        notify("ok", `${id} marked as paid`, "Synced to Supabase invoices table.");
+
+    setInvoices((prev) =>
+      prev.map((i) =>
+        i.invoice_id === invoiceUuid ? { ...i, status: "paid", paid_at: paidAt, turnaround_days: turnaroundDays } : i,
+      ),
+    );
+    void markInvoicePaidRow(invoiceUuid, paidAt, turnaroundDays)
+      .then((updated) => {
+        setInvoices((prev) =>
+          prev.map((i) =>
+            i.invoice_id === invoiceUuid
+              ? {
+                  ...i,
+                  status: "paid",
+                  paid_at: updated?.paid_at ?? paidAt,
+                  turnaround_days:
+                    typeof updated?.turnaround_days === "number" ? updated.turnaround_days : turnaroundDays,
+                }
+              : i,
+          ),
+        );
+        notify("ok", `${target.id} marked as paid`, "Synced to Supabase invoices table.");
         return refreshFromSupabase();
       })
       .catch((err) => {
-        notify("err", `Could not update ${id}`, formatErr(err));
-        void refreshFromSupabase();
+        setInvoices((prev) =>
+          prev.map((i) =>
+            i.invoice_id === invoiceUuid
+              ? { ...i, status: prevStatus, paid_at: prevPaidAt, turnaround_days: prevTurnaroundDays }
+              : i,
+          ),
+        );
+        notify("err", `Could not update ${target.id}`, formatErr(err));
       });
   };
 
@@ -566,10 +603,17 @@ export default function App() {
       return;
     }
 
-    setInvoices((prev) => prev.map((i) => (i.id === invoiceId ? { ...i, style: next } : i)));
-    void updateInvoiceStyleRow(invoiceId, next).catch((err) =>
-      notify("err", "Could not update invoice style", formatErr(err)),
-    );
+    if (!currentInv.invoice_id) {
+      notify("err", "Could not update invoice style", `Missing invoice_id UUID for ${currentInv.id}.`);
+      return;
+    }
+    const invoiceUuid = currentInv.invoice_id;
+    const prevStyle = currentInv.style;
+    setInvoices((prev) => prev.map((i) => (i.invoice_id === invoiceUuid ? { ...i, style: next } : i)));
+    void updateInvoiceStyleRow(invoiceUuid, next).catch((err) => {
+      setInvoices((prev) => prev.map((i) => (i.invoice_id === invoiceUuid ? { ...i, style: prevStyle } : i)));
+      notify("err", "Could not update invoice style", formatErr(err));
+    });
   };
 
   const handleUpdateInvoiceSender = (
@@ -590,24 +634,38 @@ export default function App() {
       return;
     }
 
-    setInvoices((prev) => prev.map((i) => (i.id === invoiceId ? { ...i, sender: next } : i)));
-    void updateInvoiceSenderRow(invoiceId, next).catch((err) =>
-      notify("err", "Could not update invoice user details", formatErr(err)),
-    );
+    if (!currentInv.invoice_id) {
+      notify("err", "Could not update invoice user details", `Missing invoice_id UUID for ${currentInv.id}.`);
+      return;
+    }
+    const invoiceUuid = currentInv.invoice_id;
+    const prevSender = currentInv.sender;
+    setInvoices((prev) => prev.map((i) => (i.invoice_id === invoiceUuid ? { ...i, sender: next } : i)));
+    void updateInvoiceSenderRow(invoiceUuid, next).catch((err) => {
+      setInvoices((prev) => prev.map((i) => (i.invoice_id === invoiceUuid ? { ...i, sender: prevSender } : i)));
+      notify("err", "Could not update invoice user details", formatErr(err));
+    });
   };
 
   const handleSaveDraft = (draftInvoice: Invoice, isUpdate: boolean) => {
     const waitClient = pendingClientWrites.current.get(draftInvoice.client_id) ?? Promise.resolve();
-    const exists = isUpdate && invoices.some((i) => i.id === draftInvoice.id);
+    const existing = isUpdate ? invoices.find((i) => i.id === draftInvoice.id) : undefined;
+    const draftWithUuid = existing?.invoice_id && !draftInvoice.invoice_id
+      ? { ...draftInvoice, invoice_id: existing.invoice_id }
+      : draftInvoice;
     const client = clients.find((c) => c.id === draftInvoice.client_id);
     void waitClient
-      .then(() => (exists ? updateDraftRow(uid, draftInvoice, client) : createInvoiceRow(uid, draftInvoice, client)))
+      .then(() =>
+        existing
+          ? updateDraftRow(uid, draftWithUuid, client)
+          : createInvoiceRow(uid, draftWithUuid, client),
+      )
       .then(() => refreshFromSupabase())
       .then(() => {
         setHighlight(draftInvoice.id);
         notify(
           "ok",
-          exists ? `${draftInvoice.id} draft updated` : `${draftInvoice.id} saved as draft`,
+          existing ? `${draftInvoice.id} draft updated` : `${draftInvoice.id} saved as draft`,
           "Saved in Supabase — edit anytime or convert to a final invoice.",
         );
         window.setTimeout(() => setHighlight(null), 5000);
@@ -694,25 +752,34 @@ export default function App() {
   };
 
   const handleDeleteDraft = (id: string) => {
-    void deleteDraftRow(uid, id)
+    const target = invoices.find((i) => i.invoice_id === id || i.id === id);
+    if (!target?.invoice_id) {
+      notify("err", `Could not delete ${id}`, "Missing invoice_id UUID for this draft.");
+      return;
+    }
+    void deleteDraftRow(uid, target.invoice_id)
       .then(() => refreshFromSupabase())
       .then(() => {
-        if (editingInvoiceId === id) setEditingInvoiceId(null);
-        if (breakdown?.id === id) setBreakdown(null);
-        notify("ok", `${id} deleted`, "Draft removed from Supabase.");
+        if (editingInvoiceId === target.id) setEditingInvoiceId(null);
+        if (breakdown?.id === target.id) setBreakdown(null);
+        notify("ok", `${target.id} deleted`, "Draft removed from Supabase.");
       })
-      .catch((err) => notifyDbError(`Could not delete ${id}`, err));
+      .catch((err) => notifyDbError(`Could not delete ${target.id}`, err));
   };
 
   const confirmDeleteInvoice = async () => {
     if (!deleteTarget || deletingInvoice) return;
     const target = deleteTarget;
+    if (!target.invoice_id) {
+      notify("err", `Could not delete ${target.id}`, "Missing invoice_id UUID for this invoice.");
+      return;
+    }
     setDeletingInvoice(true);
     try {
       if (target.status === "draft") {
-        await deleteDraftRow(uid, target.id);
+        await deleteDraftRow(uid, target.invoice_id);
       } else {
-        await deleteInvoiceRow(target.id);
+        await deleteInvoiceRow(target.invoice_id);
       }
       await refreshFromSupabase();
       if (editingInvoiceId === target.id) {

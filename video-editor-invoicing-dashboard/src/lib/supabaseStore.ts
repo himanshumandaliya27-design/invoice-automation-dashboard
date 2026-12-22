@@ -57,7 +57,7 @@ export async function checkSupabaseSchema(): Promise<SchemaStatus> {
   const checks = [
     {
       table: "invoices",
-      cols: "invoice_number,owner_id,client_phone,client_address,due_days,paid_at,turnaround_days,style,sender_profile",
+      cols: "invoice_id,invoice_number,owner_id,client_phone,client_address,due_days,paid_at,turnaround_days,style,sender_profile",
     },
     { table: "clients", cols: "id,owner_id,name,email,phone,address,company,currency,tax_rate" },
     { table: "presets", cols: "id,owner_id,name,unit_price" },
@@ -310,16 +310,34 @@ create policy "invoices_delete_own_or_n8n" on public.invoices
   for delete to authenticated
   using (owner_id = auth.uid() or owner_id is null);`;
 
-async function runWithStatusFallback(
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertInvoiceUuid(invoiceUuid: string | undefined, context: string): string {
+  const clean = (invoiceUuid || "").trim();
+  if (!UUID_RE.test(clean)) {
+    throw new Error(`${context}: Missing or invalid invoice_id UUID.`);
+  }
+  return clean;
+}
+
+export interface PaidInvoicePatch {
+  invoice_id: string;
+  status: string;
+  paid_at: string | null;
+  turnaround_days: number;
+  updated_at: string;
+}
+
+async function runWithStatusFallback<T = unknown>(
   status: Status,
   context: string,
-  exec: (dbStatus: string) => Promise<{ error: unknown }>,
-): Promise<void> {
+  exec: (dbStatus: string) => PromiseLike<{ data?: T | null; error: unknown }>,
+): Promise<T> {
   const candidates = statusCandidatesForDb(status);
   let lastErr: unknown = null;
   for (const candidate of candidates) {
-    const { error } = await exec(candidate);
-    if (!error) return;
+    const { data, error } = await exec(candidate);
+    if (!error) return data as T;
     lastErr = error;
     if (!isStatusCheckViolation(error)) {
       throw formatSupabaseError(error, context);
@@ -335,54 +353,61 @@ async function runWithStatusFallback(
 
 export async function createInvoiceRow(uid: string, invoice: Invoice, client?: Client): Promise<void> {
   const baseRow = buildInvoiceRowForDb(uid, invoice, client);
-  await runWithStatusFallback(invoice.status, "Creating invoice", async (dbStatus) =>
+  await runWithStatusFallback(invoice.status, "Creating invoice", (dbStatus) =>
     supabase.from("invoices").insert({ ...baseRow, status: dbStatus }),
   );
 }
 
 export async function updateDraftRow(uid: string, draft: Invoice, client?: Client): Promise<void> {
-  const id = sanitizeDocId(draft.id, "DRF");
+  const invoiceId = assertInvoiceUuid(draft.invoice_id, "Updating draft");
   const patch = buildInvoiceUpdateForDb(uid, { ...draft, status: "draft" }, client);
-  await runWithStatusFallback("draft", "Updating draft", async (dbStatus) =>
+  await runWithStatusFallback("draft", "Updating draft", (dbStatus) =>
     supabase
       .from("invoices")
       .update({ ...patch, status: dbStatus })
-      .eq("invoice_number", id)
-      .eq("owner_id", uid),
+      .eq("invoice_id", invoiceId)
+      .eq("owner_id", uid)
+      .select("invoice_id")
+      .single(),
   );
 }
 
 export async function updateInvoiceRow(uid: string, invoice: Invoice, client?: Client): Promise<void> {
-  const id = sanitizeDocId(invoice.id, "INV");
+  const invoiceId = assertInvoiceUuid(invoice.invoice_id, "Updating invoice");
   const patch = buildInvoiceUpdateForDb(uid, invoice, client);
-  await runWithStatusFallback(invoice.status, "Updating invoice", async (dbStatus) =>
+  await runWithStatusFallback(invoice.status, "Updating invoice", (dbStatus) =>
     supabase
       .from("invoices")
       .update({ ...patch, status: dbStatus })
-      .eq("invoice_number", id),
+      .eq("invoice_id", invoiceId)
+      .select("invoice_id")
+      .single(),
   );
 }
 
-export async function deleteDraftRow(uid: string, draftId: string): Promise<void> {
-  const id = sanitizeDocId(draftId, "DRF");
-  const { error } = await supabase
-    .from("invoices")
-    .delete()
-    .eq("invoice_number", id)
-    .eq("owner_id", uid);
-  if (error) throw formatSupabaseError(error, "Deleting draft");
-}
-
-export async function deleteInvoiceRow(invoiceNumber: string): Promise<void> {
-  const id = sanitizeDocId(invoiceNumber, "INV");
+export async function deleteDraftRow(uid: string, draftUuid: string): Promise<void> {
+  const invoiceId = assertInvoiceUuid(draftUuid, "Deleting draft");
   const { error, count } = await supabase
     .from("invoices")
     .delete({ count: "exact" })
-    .eq("invoice_number", id);
+    .eq("invoice_id", invoiceId)
+    .eq("owner_id", uid);
+  if (error) throw formatSupabaseError(error, "Deleting draft");
+  if (count === 0) {
+    throw new Error(`Deleting draft: No matching draft row found for '${invoiceId}'.`);
+  }
+}
+
+export async function deleteInvoiceRow(invoiceUuid: string): Promise<void> {
+  const invoiceId = assertInvoiceUuid(invoiceUuid, "Deleting invoice");
+  const { error, count } = await supabase
+    .from("invoices")
+    .delete({ count: "exact" })
+    .eq("invoice_id", invoiceId);
   if (error) throw formatSupabaseError(error, "Deleting invoice");
   if (count === 0) {
     throw new Error(
-      `Deleting invoice: Supabase RLS blocked deleting '${id}' (invoices_delete_own_or_n8n). Run the SQL fix in Supabase SQL Editor to enable deleting any invoice.`,
+      `Deleting invoice: Supabase RLS blocked deleting '${invoiceId}' (invoices_delete_own_or_n8n). Run the SQL fix in Supabase SQL Editor to enable deleting any invoice.`,
     );
   }
 }
@@ -390,7 +415,7 @@ export async function deleteInvoiceRow(invoiceNumber: string): Promise<void> {
 export async function clearAllStudioData(uid: string): Promise<void> {
   const invCountRes = await supabase
     .from("invoices")
-    .select("invoice_number", { count: "exact", head: true })
+    .select("invoice_id", { count: "exact", head: true })
     .eq("owner_id", uid);
   if (invCountRes.error) throw formatSupabaseError(invCountRes.error, "Checking invoices");
 
@@ -400,7 +425,7 @@ export async function clearAllStudioData(uid: string): Promise<void> {
       .from("invoices")
       .delete({ count: "exact" })
       .eq("owner_id", uid)
-      .neq("invoice_number", "");
+      .not("invoice_id", "is", null);
     if (invErr) throw formatSupabaseError(invErr, "Clearing invoices");
     if ((deletedInvCount ?? 0) < totalInvoices) {
       throw new Error(
@@ -424,60 +449,70 @@ export async function clearAllStudioData(uid: string): Promise<void> {
 
 export async function convertDraftToFinalRow(
   uid: string,
-  draftId: string,
+  draftUuid: string,
   finalInvoice: Invoice,
   client?: Client,
 ): Promise<void> {
+  const invoiceId = assertInvoiceUuid(draftUuid, "Removing converted draft");
   await createInvoiceRow(uid, finalInvoice, client);
 
-  const cleanDraftId = sanitizeDocId(draftId, "DRF");
   const { error: delErr } = await supabase
     .from("invoices")
     .delete()
-    .eq("invoice_number", cleanDraftId)
+    .eq("invoice_id", invoiceId)
     .eq("owner_id", uid);
   if (delErr) throw formatSupabaseError(delErr, "Removing converted draft");
 }
 
 export async function markInvoicePaidRow(
-  invoiceNumber: string,
+  invoiceUuid: string,
   paidAt: string,
   turnaroundDays: number,
-): Promise<void> {
-  const id = sanitizeDocId(invoiceNumber, "INV");
-  await runWithStatusFallback("paid", "Marking invoice paid", async (dbStatus) =>
+): Promise<PaidInvoicePatch> {
+  const invoiceId = assertInvoiceUuid(invoiceUuid, "Marking invoice paid");
+  const cleanPaidAt = paidAt.slice(0, 40);
+  const cleanTurnaroundDays = Math.min(3650, Math.max(0, Math.round(turnaroundDays)));
+  const updatedAt = new Date().toISOString();
+
+  return runWithStatusFallback<PaidInvoicePatch>("paid", "Marking invoice paid", (dbStatus) =>
     supabase
       .from("invoices")
       .update({
         status: dbStatus,
-        paid_at: paidAt.slice(0, 40),
-        turnaround_days: Math.min(3650, Math.max(0, Math.round(turnaroundDays))),
-        updated_at: new Date().toISOString(),
+        paid_at: cleanPaidAt,
+        turnaround_days: cleanTurnaroundDays,
+        updated_at: updatedAt,
       })
-      .eq("invoice_number", id),
+      .eq("invoice_id", invoiceId)
+      .select("invoice_id, status, paid_at, turnaround_days, updated_at")
+      .single(),
   );
 }
 
-export async function updateInvoiceStyleRow(invoiceNumber: string, style: InvoiceStyle): Promise<void> {
-  const id = sanitizeDocId(invoiceNumber, "INV");
+export async function updateInvoiceStyleRow(invoiceUuid: string, style: InvoiceStyle): Promise<void> {
+  const invoiceId = assertInvoiceUuid(invoiceUuid, "Updating invoice appearance");
   const { error } = await supabase
     .from("invoices")
     .update({
       style: sanitizeStyleForDb(style),
       updated_at: new Date().toISOString(),
     })
-    .eq("invoice_number", id);
+    .eq("invoice_id", invoiceId)
+    .select("invoice_id")
+    .single();
   if (error) throw formatSupabaseError(error, "Updating invoice appearance");
 }
 
-export async function updateInvoiceSenderRow(invoiceNumber: string, sender: SenderDetails): Promise<void> {
-  const id = sanitizeDocId(invoiceNumber, "INV");
+export async function updateInvoiceSenderRow(invoiceUuid: string, sender: SenderDetails): Promise<void> {
+  const invoiceId = assertInvoiceUuid(invoiceUuid, "Updating invoice user & bank details");
   const { error } = await supabase
     .from("invoices")
     .update({
       sender_profile: sanitizeSenderForDb(sender),
       updated_at: new Date().toISOString(),
     })
-    .eq("invoice_number", id);
+    .eq("invoice_id", invoiceId)
+    .select("invoice_id")
+    .single();
   if (error) throw formatSupabaseError(error, "Updating invoice user & bank details");
 }
